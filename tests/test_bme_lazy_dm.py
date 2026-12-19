@@ -544,3 +544,83 @@ def test_lazy_dm_safety_bounds_views_masks_and_numeric_hygiene(tmp_path):
     X_nan = np.array([[np.nan, 1.0], [np.nan, 1.0], [1.0, 2.0], [1.0, 2.0]])
     u_n, grp_n = LazyDistanceMatrix.from_features(X_nan, metric="euclidean").deduplicate()
     assert len(u_n) == 3 and grp_n == [[0], [1], [2, 3]]
+
+
+def test_stream_fasta_resize_and_inplace_compaction(tmp_path: Path):
+    """Streaming >1,024 DNA/protein FASTA records exercises in-place resize & column compaction."""
+    rng = np.random.default_rng(2026)
+    n_seq = 1350  # Exceeds initial cap=1024 to trigger resize growth + exact trim
+
+    # 1) Protein FASTA with all-gap and singleton columns to trigger in-place compaction
+    aa = np.array(list("ACDEFGHIKLMNPQRSTVWY-"))
+    p_path = tmp_path / "prot_large.faa"
+    prot_seqs = []
+    with open(p_path, "w", encoding="ascii") as fh:
+        for i in range(n_seq):
+            row = aa[rng.integers(0, len(aa), size=48)]
+            row[0] = "-"
+            row[5] = "-" if i > 0 else "A"  # singleton column -> dropped
+            row[47] = "-"
+            s = "".join(row)
+            prot_seqs.append(s)
+            fh.write(f">P{i}\n{s}\n")
+
+    ldm_file = LazyDistanceMatrix.from_msa(p_path, metric="jc20", max_dist=20.0)
+    ldm_mem = LazyDistanceMatrix.from_msa(prot_seqs, metric="jc20", seqtype="protein", max_dist=20.0)
+    assert len(ldm_file) == n_seq
+    assert ldm_file._state["seqs"].shape == ldm_mem._state["seqs"].shape
+    np.testing.assert_array_equal(ldm_file._state["seqs"], ldm_mem._state["seqs"])
+    # Verify exact distance parity on a 25-taxon slice
+    sub_idx = np.arange(0, n_seq, 55, dtype=np.intp)
+    np.testing.assert_allclose(
+        ldm_file.subset(sub_idx).to_dense(),
+        ldm_mem.subset(sub_idx).to_dense(),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+    # 2) DNA FASTA >1,024 records exercising planes.resize + zeroing + compaction
+    nt = np.array(list("ACGT-"))
+    d_path = tmp_path / "dna_large.fa"
+    dna_seqs = []
+    with open(d_path, "w", encoding="ascii") as fh:
+        for i in range(n_seq):
+            row = nt[rng.integers(0, len(nt), size=80)]
+            row[10] = "-"
+            s = "".join(row)
+            dna_seqs.append(s)
+            fh.write(f">D{i}\n{s}\n")
+
+    ldm_df = LazyDistanceMatrix.from_msa(d_path, metric="k2p", max_dist=5.0)
+    ldm_dm = LazyDistanceMatrix.from_msa(dna_seqs, metric="k2p", seqtype="dna", max_dist=5.0)
+    np.testing.assert_array_equal(ldm_df._state["planes"], ldm_dm._state["planes"])
+    np.testing.assert_allclose(
+        ldm_df.subset(sub_idx).to_dense(),
+        ldm_dm.subset(sub_idx).to_dense(),
+        rtol=1e-14,
+        atol=1e-14,
+    )
+
+    # 3) Virtual-anchor & indexed_lazy fast to_dense() parity
+    sub_va_inner = ldm_df.subset(sub_idx[:12], materialize_limit=0)
+    dv = rng.uniform(0.1, 0.9, size=12)
+    du = rng.uniform(0.1, 0.9, size=12)
+    va = LazyDistanceMatrix.from_virtual_anchors(sub_va_inner, 0.42, dv, du)
+    dense_va = va.to_dense(threads=2)
+    for i in range(len(va)):
+        np.testing.assert_allclose(dense_va[i], va.row_prefix(i, len(va)), rtol=1e-14, atol=1e-14)
+
+    idx_lazy = LazyDistanceMatrix(
+        None,
+        ldm_df.metric,
+        ids=tuple(ldm_df.ids[i] for i in sub_idx[:12]),
+        dtype=ldm_df.dtype,
+        _backend="indexed_lazy",
+        _state={"n": 12, "base": ldm_df, "idx": sub_idx[:12]},
+    )
+    np.testing.assert_allclose(
+        idx_lazy.to_dense(threads=2),
+        sub_va_inner.to_dense(threads=2),
+        rtol=1e-14,
+        atol=1e-14,
+    )

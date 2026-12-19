@@ -470,15 +470,25 @@ def _dnc_recursive(
         stats["max_depth"] = max(stats["max_depth"], cur_depth)
         stats["n_subproblems"] += 1
 
+        # Cap temporary dense subproblem materialization at <= 1 GiB when
+        # multi-round refinement (NNI/SPR) is enabled, and <= 4096 otherwise.
+        if do_nni or do_spr:
+            item_b = int(cur_dm.dtype.itemsize)
+            dense_limit = max(4096, math.isqrt((1024 * 1024 * 1024) // max(1, item_b)))
+        else:
+            dense_limit = 4096
+
         # Base case
         if cur_bb_topo is None and m <= max_size:
             if cur_perm is not None:
                 if is_lazy:
                     dm_sub = cur_dm.subset(cur_perm)
-                    if m <= 4096:
+                    if m <= dense_limit:
                         dm_sub = dm_sub.to_dense(threads=threads)
                 else:
                     dm_sub = np.ascontiguousarray(cur_dm[np.ix_(cur_perm, cur_perm)])
+            elif is_lazy and m <= dense_limit:
+                dm_sub = cur_dm.to_dense(threads=threads)
             else:
                 dm_sub = cur_dm
             res_t, res_l = _build_and_refine_base(
@@ -491,6 +501,7 @@ def _dnc_recursive(
                 tol=tol,
                 threads=threads,
             )
+            del dm_sub
             _deliver(frame, res_t, res_l)
             continue
 
@@ -515,7 +526,7 @@ def _dnc_recursive(
             bb_indices = cur_perm[local_bb_pos] if cur_perm is not None else local_bb_pos
             if is_lazy:
                 col_dm = cur_dm.subset(bb_indices)
-                dm_bb = col_dm.to_dense(threads=threads) if B <= 4096 else col_dm
+                dm_bb = col_dm.to_dense(threads=threads) if B <= dense_limit else col_dm
             else:
                 col_dm = None
                 dm_bb = np.ascontiguousarray(cur_dm[np.ix_(bb_indices, bb_indices)])
@@ -534,6 +545,8 @@ def _dnc_recursive(
         bb_ad2, bb_lens, bb_L, bb_order, _, _ = _compute_tree_ad2(
             dm_bb, bb_topo, parallel=500, threads=threads
         )
+        # Release temporary dense backbone matrix before placement & child recursion
+        del dm_bb
         if not math.isfinite(bb_L) or not np.all(np.isfinite(bb_lens)):
             raise ValueError(
                 "Non-finite (NaN or Inf) distance encountered in backbone distance matrix. "
@@ -704,7 +717,7 @@ def _dnc_recursive(
         for e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q in reversed(large_jobs):
             c = int(q_arr.shape[0])
             q_taxa = q_global[q_arr]
-            if c + 2 <= max_size and c + 2 <= 4096:
+            if c + 2 <= max_size and c + 2 <= 2048:
                 dm_loc = np.zeros((c + 2, c + 2), dtype=dt)
                 dm_loc[0, 1] = dm_loc[1, 0] = dt.type(d_uv)
                 dm_loc[0, 2:] = dm_loc[2:, 0] = dv_q.astype(dt, copy=False)

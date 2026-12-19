@@ -430,13 +430,16 @@ def _bnni_dfree(
             np.copyto(prev_lens, lens)
 
             # Decide whether incremental O(sum s_swap * n) updates are cheaper than
-            # a full O(n^2) rebuild of (ad2, ad3):
+            # a full O(n^2) rebuild of (ad2, ad3). In lazy mode, `_init_ad23()` evaluates
+            # m - 1 full rows (m*(m-1) pairs) vs. 0.5*m^2 in dense mode, so raise the
+            # switch-over threshold to 0.85 * m for lazy providers.
             est_inc_rows = 0
             for v, side in chosen:
                 n_bc = (int(sizes[tree[v, 3]]) + int(sizes[tree[v, side]]) + 2) >> 1
                 est_inc_rows += min(n_bc, m - n_bc)
 
-            if est_inc_rows < (m >> 1):
+            rebuild_thresh = (m * 17) // 20 if is_lazy else (m >> 1)
+            if est_inc_rows < rebuild_thresh:
                 for v, side in chosen:
                     _apply_one_swap(v, side)
             else:

@@ -454,6 +454,14 @@ def nni(
     stats : dict, optional
         Returned only when ``return_stats=True``.
 
+    Notes
+    -----
+    For wide sequence alignments (e.g., concatenated protein MSAs) at moderate
+    taxa counts (``n <= 20,000``) when RAM permits, materializing
+    ``(dm.to_dense(threads=...), dm.ids)`` once before multi-round ``nni`` /
+    ``spr`` avoids repeated on-the-fly distance recomputation and yields a
+    substantial speedup.
+
     See Also
     --------
     bme : Initial BME tree reconstruction.
@@ -564,6 +572,14 @@ def spr(
         Refined unrooted phylogenetic tree with balanced branch lengths.
     stats : dict, optional
         Returned only when ``return_stats=True``.
+
+    Notes
+    -----
+    For wide sequence alignments (e.g., concatenated protein MSAs) at moderate
+    taxa counts (``n <= 20,000``) when RAM permits, materializing
+    ``(dm.to_dense(threads=...), dm.ids)`` once before multi-round ``nni`` /
+    ``spr`` avoids repeated on-the-fly distance recomputation and yields a
+    substantial speedup.
 
     See Also
     --------

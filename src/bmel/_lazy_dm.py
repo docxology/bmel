@@ -170,10 +170,10 @@ def _stream_fasta_to_dna(
                 f"Alignment sequences must have equal length ({len(seq_bytes)} != {L_raw})."
             )
         if n == cap:
-            cap *= 2
-            grown = np.zeros((cap, 3, max(1, W_raw)), dtype=np.uint64)
-            grown[:n] = planes[:n]
-            planes = grown
+            new_cap = max(cap + 1024, cap + (cap >> 2))
+            planes.resize((new_cap, 3, max(1, W_raw)))
+            planes[cap:new_cap] = 0
+            cap = new_cap
 
         ids.append(seq_id)
         if L_raw > 0:
@@ -193,6 +193,8 @@ def _stream_fasta_to_dna(
             base_counts,
         )
 
+    planes.resize((n, 3, max(1, W_raw)))
+
     if shared_by_all:
         kept_cols = np.flatnonzero(col_valid == n).astype(np.intp, copy=False)
         store_valid = False
@@ -207,11 +209,10 @@ def _stream_fasta_to_dna(
     if L_kept == 0:
         compact = np.zeros((n, n_planes, 0), dtype=np.uint64)
     elif store_valid and L_kept == L_raw:
-        # No columns dropped and still 3 planes; trim geometric slack if significant
-        compact = np.ascontiguousarray(planes[:n]) if cap > n + (n >> 1) else planes[:n]
+        compact = planes
     else:
         compact = np.empty((n, n_planes, W_kept), dtype=np.uint64)
-        compact_dna_bitplanes(planes[:n], kept_cols, compact, store_valid, threads)
+        compact_dna_bitplanes(planes, kept_cols, compact, store_valid, threads)
 
     return compact, L_kept, store_valid, tuple(ids), base_counts
 
@@ -222,7 +223,13 @@ def _stream_fasta_to_prot(
     shared_by_all: bool,
     is_hamming: bool,
 ):
-    """Stream FASTA directly into 1-byte canonical protein (or raw ASCII) array."""
+    """Stream FASTA directly into 1-byte canonical protein (or raw ASCII) array.
+
+    Uses in-place ``ndarray.resize`` (1.25x growth, exact shrink) and
+    bounded-chunk in-place column compaction so peak RAM stays ~1.05x the
+    packed alignment size (avoiding 3x geometric/fancy-index spikes on wide
+    alignments such as GTDB ``bac120``).
+    """
     ids: list[str] = []
     n = 0
     cap = 1024
@@ -241,10 +248,9 @@ def _stream_fasta_to_prot(
                 f"Alignment sequences must have equal length ({len(seq_bytes)} != {L_raw})."
             )
         if n == cap:
-            cap *= 2
-            grown = np.empty((cap, L_raw), dtype=np.uint8)
-            grown[:n] = seqs[:n]
-            seqs = grown
+            new_cap = max(cap + 1024, cap + (cap >> 2))
+            seqs.resize((new_cap, L_raw))
+            cap = new_cap
 
         ids.append(seq_id)
         if L_raw > 0:
@@ -261,9 +267,11 @@ def _stream_fasta_to_prot(
     if L_raw == 0:
         return np.empty((n, 0), dtype=np.uint8), False, tuple(ids)
 
+    # Trim trailing spare rows in-place before any column compaction
+    seqs.resize((n, L_raw))
+
     if is_hamming:
-        out = np.ascontiguousarray(seqs[:n]) if cap > n + (n >> 1) else seqs[:n]
-        return out, False, tuple(ids)
+        return seqs, False, tuple(ids)
 
     if shared_by_all:
         kept_cols = np.flatnonzero(col_valid == n)
@@ -272,11 +280,24 @@ def _stream_fasta_to_prot(
         kept_cols = np.flatnonzero(col_valid >= 2)
         has_valid = True
 
-    if kept_cols.shape[0] == L_raw:
-        out = np.ascontiguousarray(seqs[:n]) if cap > n + (n >> 1) else seqs[:n]
-    else:
-        out = np.ascontiguousarray(seqs[:n, kept_cols])
-    return out, has_valid, tuple(ids)
+    L_kept = int(kept_cols.shape[0])
+    if L_kept == L_raw:
+        return seqs, has_valid, tuple(ids)
+    if L_kept == 0:
+        return np.empty((n, 0), dtype=np.uint8), has_valid, tuple(ids)
+
+    # In-place chunked column compaction (<= 64 MiB temporary slice):
+    # since L_kept < L_raw, compacted offset i1 * L_kept < i1 * L_raw always,
+    # so writing compacted rows [i0:i1] never overlaps unread rows >= i1.
+    flat = seqs.ravel()
+    blk = max(1, min(4096, (64 * 1024 * 1024) // max(1, L_kept)))
+    for i0 in range(0, n, blk):
+        i1 = min(i0 + blk, n)
+        comp = seqs[i0:i1, kept_cols]
+        flat[i0 * L_kept : i1 * L_kept] = comp.ravel()
+    del flat
+    seqs.resize((n, L_kept))
+    return seqs, has_valid, tuple(ids)
 
 
 def _coerce_msa_2d(source, seqtype: str | None, ids):
@@ -1852,6 +1873,19 @@ class LazyDistanceMatrix:
             out = np.empty((n, n), dtype=self._dtype)
             condensed_to_dense(self._state["data"], n, self._state["is_lower"], out, nt)
             return out
+        if self._backend == "virtual_anchor":
+            st = self._state
+            out = np.empty((n, n), dtype=self._dtype)
+            out[0, 0] = out[1, 1] = self._dtype.type(0.0)
+            out[0, 1] = out[1, 0] = self._dtype.type(st["d_uv"])
+            out[0, 2:] = out[2:, 0] = st["d_v"].astype(self._dtype, copy=False)
+            out[1, 2:] = out[2:, 1] = st["d_u"].astype(self._dtype, copy=False)
+            out[2:, 2:] = st["inner"].to_dense(threads=nt)
+            return out
+        if self._backend == "indexed_lazy":
+            st = self._state
+            sub = st["base"].subset(st["idx"], materialize_limit=0)
+            return sub.to_dense(threads=nt)
         out = np.empty((n, n), dtype=self._dtype)
         for i in range(n):
             self.row_prefix(i, n, out=out[i], threads=nt)

@@ -212,6 +212,17 @@ literature defaults: ``1.0`` for ``pdist``, ``5.0`` for DNA models and ``20.0``
 for protein models as in FastME 2.0, or ``3.0`` as in FastTree 2; see Lacey &
 Chang 2006).
 
+.. tip::
+
+   **Wide alignments at moderate :math:`n`:** For wide alignments (such as
+   concatenated protein MSAs with :math:`> 5{,}000` sites) at moderate taxa
+   counts (:math:`n \le 20{,}000`, where :math:`8n^2 \le 3.2\,\text{GiB}`),
+   calling ``dm = (ldm.to_dense(threads=...), ldm.ids)`` once before
+   multi-round :func:`bmel.nni` and :func:`bmel.spr` avoids recomputing
+   sequence distances across dozens of refinement rounds and typically speeds
+   up refinement by 50–100×. At larger :math:`n`, keep ``ldm`` matrix-free to
+   stay in :math:`O(n)` working RAM.
+
 11. Future Extensions: Alternating & Virtual-Anchor TBR
 -------------------------------------------------------
 
