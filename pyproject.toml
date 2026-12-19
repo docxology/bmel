@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68", "cython>=3.1", "numpy>=2.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bmel"
+version = "0.4.0"
+description = "Linear-space, asymptotically faster exact Balanced Minimum Evolution (BME) phylogenetics"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [
+    { name = "Qiyun Zhu", email = "qiyunzhu@gmail.com" },
+]
+keywords = [
+    "phylogenetics",
+    "bioinformatics",
+    "balanced minimum evolution",
+    "BME",
+    "NNI",
+    "SPR",
+    "FastME",
+    "tree reconstruction",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Cython",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = [
+    "numpy>=2.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/qiyunzhu/bmel"
+Repository = "https://github.com/qiyunzhu/bmel"
+Issues = "https://github.com/qiyunzhu/bmel/issues"
+Documentation = "https://bmel.github.io"
+
+[project.scripts]
+bmel = "bmel.cli:main"
+
+[project.optional-dependencies]
+skbio = ["scikit-bio>=0.7"]
+docs = [
+    "sphinx>=7.0",
+    "sphinx-rtd-theme>=2.0",
+    "numpydoc>=1.7",
+]
+dev = [
+    "cython>=3.1",
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

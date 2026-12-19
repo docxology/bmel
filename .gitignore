@@ -3,8 +3,13 @@ __pycache__/
 *.py[codz]
 *$py.class
 
-# C extensions
+# C extensions & Cython generated C files
 *.so
+src/bmel/*.c
+
+# Sphinx documentation
+docs/_build/
+docs/source/generated/
 
 # Distribution / packaging
 .Python
