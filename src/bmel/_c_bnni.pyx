@@ -146,39 +146,28 @@ def swap_branches_bnni(
 
 def bal_lengths_d2_f64(
     floating[::1] lens,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const Py_ssize_t[:, ::1] tree,
 ):
-    """Compute exact balanced branch lengths from `ad2` alone; return float64 sum."""
+    """Compute exact balanced branch lengths from float64 `ad2`; return float64 sum."""
     cdef Py_ssize_t n = tree.shape[0]
     cdef Py_ssize_t node, left, sib
     cdef double val, total = 0.0
-    cdef const floating* ad2l = &ad2[0, 0]
-    cdef const floating* ad2u = &ad2[1, 0]
+    cdef const double* ad2l = &ad2[0, 0]
+    cdef const double* ad2u = &ad2[1, 0]
 
     with nogil:
         for node in range(1, n):
             left = tree[node, 0]
             sib = tree[node, 3]
             if left == 0:
-                val = 0.5 * (
-                    <double>ad2l[node] + <double>ad2u[node] - <double>ad2u[sib]
-                )
+                val = 0.5 * (ad2l[node] + ad2u[node] - ad2u[sib])
             else:
-                val = 0.5 * (
-                    <double>ad2u[node]
-                    + <double>ad2l[node]
-                    - <double>ad2u[sib]
-                    - <double>ad2l[left]
-                )
+                val = 0.5 * (ad2u[node] + ad2l[node] - ad2u[sib] - ad2l[left])
             lens[node] = <floating>val
             total += val
         left = tree[0, 0]
-        val = 0.5 * (
-            <double>ad2u[left]
-            + <double>ad2u[tree[0, 1]]
-            - <double>ad2l[left]
-        )
+        val = 0.5 * (ad2u[left] + ad2u[tree[0, 1]] - ad2l[left])
         lens[0] = <floating>val
         total += val
     return total
@@ -188,22 +177,22 @@ def bal_all_swaps_d23(
     double[::1] gains,
     Py_ssize_t[::1] sides,
     const Py_ssize_t[::1] nodes,
-    const floating[:, ::1] ad2,
-    const floating[:, ::1] ad3,
+    const double[:, ::1] ad2,
+    const double[:, ::1] ad3,
     const Py_ssize_t[:, ::1] tree,
     bint parallel=False,
     int num_threads=1,
 ):
-    """Evaluate 4 * (L_before - L_after) for all internal edges using `ad2` and `ad3`."""
+    """Evaluate 4 * (L_before - L_after) for all internal edges using float64 `ad2` and `ad3`."""
     cdef Py_ssize_t nb = nodes.shape[0]
     cdef Py_ssize_t b, v, lft, sib
     cdef double Lcomm, L1, L2
-    cdef const floating* ad2l = &ad2[0, 0]
-    cdef const floating* ad2u = &ad2[1, 0]
-    cdef const floating* ad3_0 = &ad3[0, 0]
-    cdef const floating* ad3_1 = &ad3[1, 0]
-    cdef const floating* ad3_2 = &ad3[2, 0]
-    cdef const floating* ad3_3 = &ad3[3, 0]
+    cdef const double* ad2l = &ad2[0, 0]
+    cdef const double* ad2u = &ad2[1, 0]
+    cdef const double* ad3_0 = &ad3[0, 0]
+    cdef const double* ad3_1 = &ad3[1, 0]
+    cdef const double* ad3_2 = &ad3[2, 0]
+    cdef const double* ad3_3 = &ad3[3, 0]
     cdef const Py_ssize_t* tree_p = &tree[0, 0]
     cdef const Py_ssize_t* nodes_p = &nodes[0]
     cdef double* gains_p = &gains[0]
@@ -218,9 +207,9 @@ def bal_all_swaps_d23(
             gains_p[b] = 0.0
             continue
         sib = tree_p[(v << 2) + 3]
-        Lcomm = <double>ad2u[sib] + <double>ad2l[lft]
-        L1 = <double>ad3_0[v] + <double>ad3_3[v]
-        L2 = <double>ad3_1[v] + <double>ad3_2[v]
+        Lcomm = ad2u[sib] + ad2l[lft]
+        L1 = ad3_0[v] + ad3_3[v]
+        L2 = ad3_1[v] + ad3_2[v]
         if L1 >= Lcomm and L2 >= Lcomm:
             gains_p[b] = 0.0
             sides_p[b] = 0
@@ -310,8 +299,8 @@ def bal_init_ad2_ad3_dense(
     const floating[:, ::1] dm,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] order,
-    floating[:, ::1] ad2,
-    floating[:, ::1] ad3,
+    double[:, ::1] ad2,
+    double[:, ::1] ad3,
     double[:, :, ::1] thr_acc,
     double[:, ::1] thr_adkl,
     double[:, ::1] thr_adku,
@@ -380,15 +369,15 @@ def bal_init_ad2_ad3_dense(
             compute_ad3,
         )
 
-    # Deterministic reduction across thread accumulators into ad2 (and ad3)
+    # Deterministic reduction across thread accumulators into float64 ad2 (and ad3)
     with nogil:
-        ad2[0, 0] = <floating>0.0
-        ad2[1, 0] = <floating>0.0
+        ad2[0, 0] = 0.0
+        ad2[1, 0] = 0.0
         if compute_ad3:
-            ad3[0, 0] = <floating>0.0
-            ad3[1, 0] = <floating>0.0
-            ad3[2, 0] = <floating>0.0
-            ad3[3, 0] = <floating>0.0
+            ad3[0, 0] = 0.0
+            ad3[1, 0] = 0.0
+            ad3[2, 0] = 0.0
+            ad3[3, 0] = 0.0
             for u in range(1, n):
                 s0 = s1 = s2 = s3 = s4 = s5 = 0.0
                 for t in range(n_thr):
@@ -399,12 +388,12 @@ def bal_init_ad2_ad3_dense(
                     s3 += t_base[3 * n + u]
                     s4 += t_base[4 * n + u]
                     s5 += t_base[5 * n + u]
-                ad2[0, u] = <floating>s0
-                ad2[1, u] = <floating>s1
-                ad3[0, u] = <floating>s2
-                ad3[1, u] = <floating>s3
-                ad3[2, u] = <floating>s4
-                ad3[3, u] = <floating>s5
+                ad2[0, u] = s0
+                ad2[1, u] = s1
+                ad3[0, u] = s2
+                ad3[1, u] = s3
+                ad3[2, u] = s4
+                ad3[3, u] = s5
         else:
             for u in range(1, n):
                 s0 = s1 = 0.0
@@ -412,8 +401,8 @@ def bal_init_ad2_ad3_dense(
                     t_base = acc_0 + t * stride_c
                     s0 += t_base[u]
                     s1 += t_base[n + u]
-                ad2[0, u] = <floating>s0
-                ad2[1, u] = <floating>s1
+                ad2[0, u] = s0
+                ad2[1, u] = s1
 
 
 def bal_init_ad2_ad3_tile(
@@ -476,11 +465,11 @@ def bal_init_ad2_ad3_tile(
 
 def bal_init_ad2_ad3_finalize(
     const double[:, :, ::1] thr_acc,
-    floating[:, ::1] ad2,
-    floating[:, ::1] ad3,
+    double[:, ::1] ad2,
+    double[:, ::1] ad3,
     bint compute_ad3=True,
 ):
-    """Reduce `thr_acc` into `ad2` (and optionally `ad3`) after tiled lazy accumulation."""
+    """Reduce `thr_acc` into float64 `ad2` (and optionally `ad3`) after tiled lazy accumulation."""
     cdef Py_ssize_t n_thr = thr_acc.shape[0]
     cdef Py_ssize_t n_ch = thr_acc.shape[1]
     cdef Py_ssize_t n = ad2.shape[1]
@@ -491,13 +480,13 @@ def bal_init_ad2_ad3_finalize(
     cdef Py_ssize_t stride_c = n_ch * n
 
     with nogil:
-        ad2[0, 0] = <floating>0.0
-        ad2[1, 0] = <floating>0.0
+        ad2[0, 0] = 0.0
+        ad2[1, 0] = 0.0
         if compute_ad3:
-            ad3[0, 0] = <floating>0.0
-            ad3[1, 0] = <floating>0.0
-            ad3[2, 0] = <floating>0.0
-            ad3[3, 0] = <floating>0.0
+            ad3[0, 0] = 0.0
+            ad3[1, 0] = 0.0
+            ad3[2, 0] = 0.0
+            ad3[3, 0] = 0.0
             for u in range(1, n):
                 s0 = s1 = s2 = s3 = s4 = s5 = 0.0
                 for t in range(n_thr):
@@ -508,12 +497,12 @@ def bal_init_ad2_ad3_finalize(
                     s3 += t_base[3 * n + u]
                     s4 += t_base[4 * n + u]
                     s5 += t_base[5 * n + u]
-                ad2[0, u] = <floating>s0
-                ad2[1, u] = <floating>s1
-                ad3[0, u] = <floating>s2
-                ad3[1, u] = <floating>s3
-                ad3[2, u] = <floating>s4
-                ad3[3, u] = <floating>s5
+                ad2[0, u] = s0
+                ad2[1, u] = s1
+                ad3[0, u] = s2
+                ad3[1, u] = s3
+                ad3[2, u] = s4
+                ad3[3, u] = s5
         else:
             for u in range(1, n):
                 s0 = s1 = 0.0
@@ -521,8 +510,8 @@ def bal_init_ad2_ad3_finalize(
                     t_base = acc_0 + t * stride_c
                     s0 += t_base[u]
                     s1 += t_base[n + u]
-                ad2[0, u] = <floating>s0
-                ad2[1, u] = <floating>s1
+                ad2[0, u] = s0
+                ad2[1, u] = s1
 
 
 # =============================================================================
@@ -1062,13 +1051,13 @@ def bal_bnni_swap_finish(
     const Py_ssize_t[::1] sizes,
     const Py_ssize_t[::1] deeps,
     const double[::1] npots,
-    floating[:, ::1] ad2,
-    floating[:, ::1] ad3,
+    double[:, ::1] ad2,
+    double[:, ::1] ad3,
     double[::1] tax_diff_buf,
     double[::1] node_diff,
     double[::1] anc_diff_u,
 ):
-    """Apply exact Delta-Free update to `ad2` and `ad3` BEFORE `swap_branches_bnni`.
+    """Apply exact Delta-Free update to float64 `ad2` and `ad3` BEFORE `swap_branches_bnni`.
 
     Uses the pre-swap tree topology (where `B = sib(v)`, `C = tree[v, side]`,
     `D = tree[v, 1 - side]`, `p = tree[v, 2]`), leaving `ad2` and `ad3` in their
@@ -1083,12 +1072,12 @@ def bal_bnni_swap_finish(
     cdef const Py_ssize_t* anc_p = &anc_nodes[0]
     cdef const Py_ssize_t* cuz_p = &cuz_nodes[0]
 
-    cdef floating* ad2l = &ad2[0, 0]
-    cdef floating* ad2u = &ad2[1, 0]
-    cdef floating* ad3_0 = &ad3[0, 0]
-    cdef floating* ad3_1 = &ad3[1, 0]
-    cdef floating* ad3_2 = &ad3[2, 0]
-    cdef floating* ad3_3 = &ad3[3, 0]
+    cdef double* ad2l = &ad2[0, 0]
+    cdef double* ad2u = &ad2[1, 0]
+    cdef double* ad3_0 = &ad3[0, 0]
+    cdef double* ad3_1 = &ad3[1, 0]
+    cdef double* ad3_2 = &ad3[2, 0]
+    cdef double* ad3_3 = &ad3[3, 0]
 
     cdef double* td_p = &tax_diff_buf[0]
     cdef double* nd_p = &node_diff[0]
@@ -1099,7 +1088,7 @@ def bal_bnni_swap_finish(
     cdef Py_ssize_t C = tree_p[(v << 2) + side]
     cdef Py_ssize_t D = tree_p[(v << 2) + (1 - side)]
 
-    cdef Py_ssize_t i, i0, i1, u, lft, rgt, d0, h, lvl, cur, anc, cuz, gp, aunt
+    cdef Py_ssize_t i, i0, i1, u, lft, rgt, d0, h, lvl, cur, anc, cuz
     cdef double dAB, dCD, dAC, dAD, dBC, dBD
     cdef double o0, o1, o2, o3, w, d_gp, d_aunt
     cdef const double* cb_tax
@@ -1137,33 +1126,33 @@ def bal_bnni_swap_finish(
         # ---------------------------------------------------------------------
         # Region 1: Swap edge (v, p) and its 4 incident subtrees A, B, C, D
         # ---------------------------------------------------------------------
-        dAB = <double>ad2u[B]
-        dCD = <double>ad2l[C]
+        dAB = ad2u[B]
+        dCD = ad2l[C]
         if side == 0:
-            dAC = <double>ad3_0[v]
-            dAD = <double>ad3_1[v]
-            dBC = <double>ad3_2[v]
-            dBD = <double>ad3_3[v]
-            ad3_0[v] = <floating>dAB
-            ad3_1[v] = <floating>dAD
-            ad3_2[v] = <floating>dBC
-            ad3_3[v] = <floating>dCD
+            dAC = ad3_0[v]
+            dAD = ad3_1[v]
+            dBC = ad3_2[v]
+            dBD = ad3_3[v]
+            ad3_0[v] = dAB
+            ad3_1[v] = dAD
+            ad3_2[v] = dBC
+            ad3_3[v] = dCD
         else:
-            dAD = <double>ad3_0[v]
-            dAC = <double>ad3_1[v]
-            dBD = <double>ad3_2[v]
-            dBC = <double>ad3_3[v]
-            ad3_0[v] = <floating>dAD
-            ad3_1[v] = <floating>dAB
-            ad3_2[v] = <floating>dCD
-            ad3_3[v] = <floating>dBC
+            dAD = ad3_0[v]
+            dAC = ad3_1[v]
+            dBD = ad3_2[v]
+            dBC = ad3_3[v]
+            ad3_0[v] = dAD
+            ad3_1[v] = dAB
+            ad3_2[v] = dCD
+            ad3_3[v] = dBC
 
-        ad2u[v] = <floating>(0.5 * (dAB + dAD))
-        ad2l[v] = ad2l[C] = <floating>(0.5 * (dBC + dCD))
-        ad2u[C] = <floating>dAC
-        ad2l[B] = ad2l[D] = <floating>dBD
-        ad2u[B] = <floating>(0.5 * (dAB + dBC))
-        ad2u[D] = <floating>(0.5 * (dAD + dCD))
+        ad2u[v] = 0.5 * (dAB + dAD)
+        ad2l[v] = ad2l[C] = 0.5 * (dBC + dCD)
+        ad2u[C] = dAC
+        ad2l[B] = ad2l[D] = dBD
+        ad2u[B] = 0.5 * (dAB + dBC)
+        ad2u[D] = 0.5 * (dAD + dCD)
 
         # Update p's own ad3[:, p] (for p's children v and C) if p != 0
         if p != 0:
@@ -1171,16 +1160,16 @@ def bal_bnni_swap_finish(
             d_aunt = nd_p[cuz_p[0]]
             if tree_p[p << 2] == v:
                 # v is left child of p, B->C is right child of p
-                ad3_0[p] = <floating>(<double>ad3_0[p] - 0.5 * d_gp)
-                ad3_2[p] = <floating>(<double>ad3_2[p] - 0.5 * d_aunt)
-                ad3_1[p] = <floating>(<double>ad3_1[p] + d_gp)
-                ad3_3[p] = <floating>(<double>ad3_3[p] + d_aunt)
+                ad3_0[p] = ad3_0[p] - 0.5 * d_gp
+                ad3_2[p] = ad3_2[p] - 0.5 * d_aunt
+                ad3_1[p] = ad3_1[p] + d_gp
+                ad3_3[p] = ad3_3[p] + d_aunt
             else:
                 # B->C is left child of p, v is right child of p
-                ad3_1[p] = <floating>(<double>ad3_1[p] - 0.5 * d_gp)
-                ad3_3[p] = <floating>(<double>ad3_3[p] - 0.5 * d_aunt)
-                ad3_0[p] = <floating>(<double>ad3_0[p] + d_gp)
-                ad3_2[p] = <floating>(<double>ad3_2[p] + d_aunt)
+                ad3_1[p] = ad3_1[p] - 0.5 * d_gp
+                ad3_3[p] = ad3_3[p] - 0.5 * d_aunt
+                ad3_0[p] = ad3_0[p] + d_gp
+                ad3_2[p] = ad3_2[p] + d_aunt
 
         # ---------------------------------------------------------------------
         # Region 2: Strictly inside D (delta(D^U) = -0.25 * (C - B))
@@ -1188,10 +1177,10 @@ def bal_bnni_swap_finish(
         lft = tree_p[D << 2]
         if lft != 0:
             rgt = tree_p[(D << 2) + 1]
-            ad3_0[D] = <floating>(<double>ad3_0[D] + 0.5 * nd_p[lft])
-            ad3_1[D] = <floating>(<double>ad3_1[D] + 0.5 * nd_p[rgt])
-            ad3_2[D] = <floating>(<double>ad3_2[D] - nd_p[lft])
-            ad3_3[D] = <floating>(<double>ad3_3[D] - nd_p[rgt])
+            ad3_0[D] = ad3_0[D] + 0.5 * nd_p[lft]
+            ad3_1[D] = ad3_1[D] + 0.5 * nd_p[rgt]
+            ad3_2[D] = ad3_2[D] - nd_p[lft]
+            ad3_3[D] = ad3_3[D] - nd_p[rgt]
 
             d0 = deeps_p[D]
             i0 = index_p[D] + 1
@@ -1200,12 +1189,12 @@ def bal_bnni_swap_finish(
                 u = order_p[i]
                 h = deeps_p[u] - d0
                 w = npots_p[h + 1]
-                ad2u[u] = <floating>(<double>ad2u[u] - w * nd_p[u])
+                ad2u[u] = ad2u[u] - w * nd_p[u]
                 lft = tree_p[u << 2]
                 if lft != 0:
                     rgt = tree_p[(u << 2) + 1]
-                    ad3_0[u] = <floating>(<double>ad3_0[u] - w * nd_p[lft])
-                    ad3_1[u] = <floating>(<double>ad3_1[u] - w * nd_p[rgt])
+                    ad3_0[u] = ad3_0[u] - w * nd_p[lft]
+                    ad3_1[u] = ad3_1[u] - w * nd_p[rgt]
 
         # ---------------------------------------------------------------------
         # Region 3: Strictly inside B (delta(B^U) = -0.25 * (A - D))
@@ -1213,14 +1202,14 @@ def bal_bnni_swap_finish(
         lft = tree_p[B << 2]
         if lft != 0:
             rgt = tree_p[(B << 2) + 1]
-            o0 = <double>ad3_0[B]
-            o1 = <double>ad3_1[B]
-            o2 = <double>ad3_2[B]
-            o3 = <double>ad3_3[B]
-            ad3_0[B] = <floating>(o2 + 0.5 * nd_p[lft])
-            ad3_1[B] = <floating>(o3 + 0.5 * nd_p[rgt])
-            ad3_2[B] = <floating>(o0 - nd_p[lft])
-            ad3_3[B] = <floating>(o1 - nd_p[rgt])
+            o0 = ad3_0[B]
+            o1 = ad3_1[B]
+            o2 = ad3_2[B]
+            o3 = ad3_3[B]
+            ad3_0[B] = o2 + 0.5 * nd_p[lft]
+            ad3_1[B] = o3 + 0.5 * nd_p[rgt]
+            ad3_2[B] = o0 - nd_p[lft]
+            ad3_3[B] = o1 - nd_p[rgt]
 
             d0 = deeps_p[B]
             i0 = index_p[B] + 1
@@ -1229,12 +1218,12 @@ def bal_bnni_swap_finish(
                 u = order_p[i]
                 h = deeps_p[u] - d0
                 w = npots_p[h + 1]
-                ad2u[u] = <floating>(<double>ad2u[u] - w * nd_p[u])
+                ad2u[u] = ad2u[u] - w * nd_p[u]
                 lft = tree_p[u << 2]
                 if lft != 0:
                     rgt = tree_p[(u << 2) + 1]
-                    ad3_0[u] = <floating>(<double>ad3_0[u] - w * nd_p[lft])
-                    ad3_1[u] = <floating>(<double>ad3_1[u] - w * nd_p[rgt])
+                    ad3_0[u] = ad3_0[u] - w * nd_p[lft]
+                    ad3_1[u] = ad3_1[u] - w * nd_p[rgt]
 
         # ---------------------------------------------------------------------
         # Region 4: Strictly inside C (delta(C^U) = +0.25 * (A - D))
@@ -1242,14 +1231,14 @@ def bal_bnni_swap_finish(
         lft = tree_p[C << 2]
         if lft != 0:
             rgt = tree_p[(C << 2) + 1]
-            o0 = <double>ad3_0[C]
-            o1 = <double>ad3_1[C]
-            o2 = <double>ad3_2[C]
-            o3 = <double>ad3_3[C]
-            ad3_0[C] = <floating>(o2 + nd_p[lft])
-            ad3_1[C] = <floating>(o3 + nd_p[rgt])
-            ad3_2[C] = <floating>(o0 - 0.5 * nd_p[lft])
-            ad3_3[C] = <floating>(o1 - 0.5 * nd_p[rgt])
+            o0 = ad3_0[C]
+            o1 = ad3_1[C]
+            o2 = ad3_2[C]
+            o3 = ad3_3[C]
+            ad3_0[C] = o2 + nd_p[lft]
+            ad3_1[C] = o3 + nd_p[rgt]
+            ad3_2[C] = o0 - 0.5 * nd_p[lft]
+            ad3_3[C] = o1 - 0.5 * nd_p[rgt]
 
             d0 = deeps_p[C]
             i0 = index_p[C] + 1
@@ -1258,12 +1247,12 @@ def bal_bnni_swap_finish(
                 u = order_p[i]
                 h = deeps_p[u] - d0
                 w = npots_p[h + 1]
-                ad2u[u] = <floating>(<double>ad2u[u] + w * nd_p[u])
+                ad2u[u] = ad2u[u] + w * nd_p[u]
                 lft = tree_p[u << 2]
                 if lft != 0:
                     rgt = tree_p[(u << 2) + 1]
-                    ad3_0[u] = <floating>(<double>ad3_0[u] + w * nd_p[lft])
-                    ad3_1[u] = <floating>(<double>ad3_1[u] + w * nd_p[rgt])
+                    ad3_0[u] = ad3_0[u] + w * nd_p[lft]
+                    ad3_1[u] = ad3_1[u] + w * nd_p[rgt]
 
         # ---------------------------------------------------------------------
         # Region 5: Strictly inside A (spine above p + cousin clades)
@@ -1274,24 +1263,24 @@ def bal_bnni_swap_finish(
             cuz = cuz_p[lvl]
             w = npots_p[lvl + 2]
 
-            ad2u[cur] = <floating>(<double>ad2u[cur] + w * au_p[lvl])
-            ad2l[cur] = ad2l[cuz] = <floating>(<double>ad2l[cuz] + w * nd_p[cuz])
+            ad2u[cur] = ad2u[cur] + w * au_p[lvl]
+            ad2l[cur] = ad2l[cuz] = ad2l[cuz] + w * nd_p[cuz]
 
             if anc != 0:
                 d_gp = au_p[lvl + 1]
                 d_aunt = nd_p[cuz_p[lvl + 1]]
                 if tree_p[anc << 2] == cur:
-                    ad3_0[anc] = <floating>(<double>ad3_0[anc] + w * d_gp)
-                    ad3_2[anc] = <floating>(<double>ad3_2[anc] + w * d_aunt)
+                    ad3_0[anc] = ad3_0[anc] + w * d_gp
+                    ad3_2[anc] = ad3_2[anc] + w * d_aunt
                 else:
-                    ad3_1[anc] = <floating>(<double>ad3_1[anc] + w * d_gp)
-                    ad3_3[anc] = <floating>(<double>ad3_3[anc] + w * d_aunt)
+                    ad3_1[anc] = ad3_1[anc] + w * d_gp
+                    ad3_3[anc] = ad3_3[anc] + w * d_aunt
 
             lft = tree_p[cuz << 2]
             if lft != 0:
                 rgt = tree_p[(cuz << 2) + 1]
-                ad3_2[cuz] = <floating>(<double>ad3_2[cuz] + w * nd_p[lft])
-                ad3_3[cuz] = <floating>(<double>ad3_3[cuz] + w * nd_p[rgt])
+                ad3_2[cuz] = ad3_2[cuz] + w * nd_p[lft]
+                ad3_3[cuz] = ad3_3[cuz] + w * nd_p[rgt]
 
                 d0 = deeps_p[cuz]
                 i0 = index_p[cuz] + 1
@@ -1300,11 +1289,11 @@ def bal_bnni_swap_finish(
                     u = order_p[i]
                     h = deeps_p[u] - d0
                     w = npots_p[lvl + h + 2]
-                    ad2u[u] = <floating>(<double>ad2u[u] + w * nd_p[u])
+                    ad2u[u] = ad2u[u] + w * nd_p[u]
                     lft = tree_p[u << 2]
                     if lft != 0:
                         rgt = tree_p[(u << 2) + 1]
-                        ad3_0[u] = <floating>(<double>ad3_0[u] + w * nd_p[lft])
-                        ad3_1[u] = <floating>(<double>ad3_1[u] + w * nd_p[rgt])
+                        ad3_0[u] = ad3_0[u] + w * nd_p[lft]
+                        ad3_1[u] = ad3_1[u] + w * nd_p[rgt]
 
             cur = anc

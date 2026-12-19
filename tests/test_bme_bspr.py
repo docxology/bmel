@@ -373,3 +373,78 @@ def test_real_deblur_bspr_vs_skbio():
     assert st_r8["n_rounds"] < st_ex["n_moves"]
     assert _tree_len(obs_ba) <= _tree_len(ref_tn) * 1.002
     assert _tree_len(obs_r8) <= _tree_len(ref_tn) * 1.005
+
+
+def test_delta_r_init_finite_radius_no_truncation_and_safety_guards():
+    """delta_r_init with finite R < m must not truncate max_dist=None or break rollback, plus Inf/diag/m<3 checks."""
+    from bmel._bme_bnni import _bnni_dfree
+    from bmel._bme_dfree import _bme_dfree
+
+    m = 20
+    dm = _make_yule_dm(m, seed=99, noise=0.18)
+    captured = {}
+
+    def _cap(k, n_cur, tree, order, keys, vals, n_live):
+        if k == m - 1:
+            captured["keys"] = keys.copy()
+            captured["vals"] = vals.copy()
+            captured["order"] = order.copy()
+
+    t_r4, _ = _bme_radius_r(dm, radius=4, parallel=False, _step_callback=_cap)
+    ad2_approx = np.zeros((2, t_r4.shape[0]), dtype=np.float64)
+
+    _, _, st_ref = _bspr_dfree(dm, t_r4.copy(), max_dist=None, return_stats=True)
+    _, _, st_dr = _bspr_dfree(
+        dm,
+        t_r4.copy(),
+        order=captured["order"].copy(),
+        max_dist=None,
+        delta_r_init=(captured["keys"], captured["vals"], ad2_approx, 4),
+        return_stats=True,
+    )
+    assert st_dr["n_moves"] == st_ref["n_moves"]
+    np.testing.assert_allclose(st_dr["final_L"], st_ref["final_L"], rtol=1e-12, atol=1e-12)
+
+    # Inf and dirty-diagonal guards across BME, Radius-R, BNNI, BSPR
+    dm_inf = dm.copy()
+    dm_inf[2, 7] = dm_inf[7, 2] = np.inf
+    with pytest.raises(ValueError, match="Non-finite"):
+        _bme_dfree(dm_inf)
+    with pytest.raises(ValueError, match="Non-finite"):
+        _bme_radius_r(dm_inf, radius=6)
+    with pytest.raises(ValueError, match="Non-finite"):
+        _bnni_dfree(dm_inf, t_r4.copy())
+    with pytest.raises(ValueError, match="Non-finite"):
+        _bspr_dfree(dm_inf, t_r4.copy())
+
+    dm_dnan = dm.copy()
+    dm_dnan[3, 3] = np.nan
+    with pytest.raises(ValueError, match="diagonal"):
+        _bme_dfree(dm_dnan)
+    with pytest.raises(ValueError, match="diagonal"):
+        _bnni_dfree(dm_dnan, t_r4.copy())
+    with pytest.raises(ValueError, match="diagonal"):
+        _bspr_dfree(dm_dnan, t_r4.copy())
+
+    # max_depth < 0, non-square dm, and m < 3 guards
+    with pytest.raises(ValueError, match="max_depth"):
+        _bme_dfree(dm, max_depth=-1)
+    with pytest.raises(ValueError, match="square"):
+        _bme_dfree(np.zeros((10, 4)))
+    with pytest.raises(ValueError, match="at least 3"):
+        _bspr_dfree(np.zeros((2, 2)), np.zeros((1, 4), dtype=np.intp))
+    with pytest.raises(ValueError, match="at least 3"):
+        _bnni_dfree(np.zeros((2, 2)), np.zeros((1, 4), dtype=np.intp))
+
+    # Lazy BSPR Pass 2 cross_block parity on float32 + float64 MSAs
+    rng = np.random.default_rng(77)
+    bases = np.array(list("ACGT"))
+    seqs = ["".join(bases[rng.integers(0, 4, size=80)]) for _ in range(25)]
+    for dt in (np.float64, np.float32):
+        ldm = LazyDistanceMatrix.from_msa(seqs, metric="pdist", dtype=dt)
+        dense = ldm.to_dense()
+        t0, _ = _bme_dfree(dense, parallel=False)
+        t_lz, l_lz, st_lz = _bspr_dfree(ldm, t0.copy(), batch=False, parallel=True, threads=2, return_stats=True)
+        t_dn, l_dn, st_dn = _bspr_dfree(dense, t0.copy(), batch=False, parallel=True, threads=2, return_stats=True)
+        np.testing.assert_allclose(st_lz["final_L"], st_dn["final_L"], rtol=1e-6 if dt == np.float32 else 1e-12)
+        assert st_lz["n_moves"] == st_dn["n_moves"]

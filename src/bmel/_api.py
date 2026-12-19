@@ -20,7 +20,7 @@ from ._bme_radius_r import _bme_radius_r
 from ._dnc import _remap_topology_taxa
 from ._fuse import _fuse_topologies
 from ._io import read_newick, read_phylip_dm
-from ._lazy_dm import LazyDistanceMatrix
+from ._lazy_dm import LazyDistanceMatrix, _as_c_symmetric
 from ._place import _extract_backbone_tree
 from ._tree import Tree, _expand_dedup_tree
 
@@ -38,10 +38,18 @@ def _coerce_dm_input(dm, dtype=np.float64, allow_phylip_stream: bool = False):
 
     if isinstance(dm, tuple) and len(dm) == 2:
         arr, ids = dm
-        arr = np.ascontiguousarray(arr)
-        if arr.dtype not in (np.float32, np.float64):
-            arr = arr.astype(np.float64, copy=False)
-        return arr, tuple(str(x) for x in ids), arr.dtype
+        arr = np.asarray(arr)
+        if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
+            raise ValueError(
+                f"Expected a square 2D distance matrix, got shape {arr.shape}."
+            )
+        ids_t = tuple(str(x) for x in ids)
+        if len(ids_t) != arr.shape[0]:
+            raise ValueError(
+                f"Expected {arr.shape[0]} taxon IDs, got {len(ids_t)}."
+            )
+        arr = _as_c_symmetric(arr)
+        return arr, ids_t, arr.dtype
 
     # Duck-type skbio.DistanceMatrix without requiring scikit-bio at import time
     if hasattr(dm, "data") and hasattr(dm, "ids"):
@@ -49,19 +57,21 @@ def _coerce_dm_input(dm, dtype=np.float64, allow_phylip_stream: bool = False):
         if isinstance(flags, dict) and flags.get("CONDENSED", False):
             ldm = LazyDistanceMatrix.from_condensed(dm.data, layout="upper", ids=dm.ids)
             return ldm, ldm.ids, ldm.dtype
-        arr = np.ascontiguousarray(dm.data)
-        if arr.dtype not in (np.float32, np.float64):
-            arr = arr.astype(np.float64, copy=False)
+        arr = np.asarray(dm.data)
+        if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
+            raise ValueError(
+                f"Expected a square 2D distance matrix, got shape {arr.shape}."
+            )
+        arr = _as_c_symmetric(arr)
         return arr, tuple(str(x) for x in dm.ids), arr.dtype
 
     # Plain 2D ndarray
-    arr = np.ascontiguousarray(dm)
+    arr = np.asarray(dm)
     if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
         raise ValueError(
             f"Expected a square 2D distance matrix, got shape {arr.shape}."
         )
-    if arr.dtype not in (np.float32, np.float64):
-        arr = arr.astype(np.float64, copy=False)
+    arr = _as_c_symmetric(arr)
     ids = tuple(str(i) for i in range(arr.shape[0]))
     return arr, ids, arr.dtype
 
@@ -291,6 +301,8 @@ def bme(
         B = len(bb_ids)
         if B < 3:
             raise ValueError("Backbone tree must contain at least 3 taxa.")
+        if len(set(bb_ids)) != B:
+            raise ValueError("Backbone tree contains duplicate taxon IDs.")
         id_to_idx = {tid: idx for idx, tid in enumerate(ids)}
         if len(id_to_idx) != len(ids):
             raise ValueError("Distance matrix contains duplicate taxon IDs.")

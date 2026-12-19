@@ -3,16 +3,18 @@
 """Cython kernels for Phase 2: Radius-R Sparse Delta_R Single-Pass Streaming BME.
 
 Maintains a flat open-addressing hash table (`uint64` keys, `floating` values) storing
-the exact set of disjoint subtree pairs `{u, v}` with topological subtree distance
-`2 <= dist_sub(u, v) <= R` (`R >= 3`), alongside the `(2, N)` `ad2` array for O(k)
+the exact key set of disjoint subtree pairs `{u, v}` with topological subtree distance
+`2 <= dist_sub(u, v) <= R` (`R >= 2`), alongside the `(2, N)` `ad2` array for O(k)
 Step 2 branch search and O(n) final branch lengths.
 
 Properties:
 - Strictly single-pass over input distances `dm[k, :k]` (zero Step 3 distance reads).
-- Exact monotonic closure: every insertion updates only the local radius-R ball around
-  the insertion edge in O(C_R + depth) time, evicting pairs crossing R -> R + 1.
+- Exact key-set closure: every insertion updates only the local radius-R ball around
+  the insertion edge, evicting pairs crossing R -> R + 1.
 - When `R >= m` (tree diameter), matches exact Desper & Gascuel (2002) BME bit-for-bit.
-- For finite `R` (e.g., `R = 8, 10, 12`), distant-2 error is bounded by O(2^{-(R-1)}).
+- For finite `R` (e.g., `R = 8, 10, 12`), boundary values near distance `R` omit
+  ancestor contributions from beyond `R` (error O(2^{-(R-d+2)}) at distance `d`,
+  attenuating to O(2^{-(R+1)}) at `ad2`).
 """
 
 from cython cimport floating

@@ -158,7 +158,12 @@ Balaban et al. 2022, 2024; DIPPER, Walia et al. 2026), :func:`bmel.dnc`
 recursively partitions the dataset using exact BME placement:
 
 1. Build (or accept) a backbone tree on :math:`B \le \text{max\_size}` taxa
-   (optionally refined with ``nni`` or ``spr``).
+   (optionally refined with ``nni`` or ``spr``). When no backbone is supplied
+   and ``starts=0``, ``dnc`` selects the :math:`B` backbone taxa at every
+   recursion level using deterministic evenly-spaced integer striding
+   ``(i * (m - 1)) // (B - 1)`` (pinning virtual anchors ``V, U`` at deeper
+   levels)—requiring zero RNG while remaining phylum-stratified even on
+   taxonomically sorted alignments.
 2. Place all remaining :math:`Q = N - B` taxa onto backbone edges in
    :math:`O(Q \cdot B)` time, clustering queries by attachment edge :math:`e`.
 3. For each non-empty cluster :math:`C_e`, augment :math:`C_e` with two
@@ -175,6 +180,17 @@ recursively partitions the dataset using exact BME placement:
 This eliminates general unrooted tree merging, runs in :math:`O(N \log N)` time
 and strictly :math:`O(N)` memory, and recovers **both topology and branch
 lengths 100% exactly on additive trees** across arbitrary recursion depths.
+
+.. note::
+
+   **Branch lengths on non-additive data:** To preserve strict
+   :math:`O(N \log N)` scaling, single-start ``dnc`` returns the spliced,
+   radial-corrected local branch lengths rather than running a post-hoc
+   :math:`O(N^2)` global balanced-length pass over all :math:`N` taxa. On
+   noisy (non-additive) matrices these lengths are fast local approximations
+   (exact global Pauplin lengths are computed when ``fuse=True`` is enabled,
+   which incurs :math:`O(N^2)` global scoring, or via an optional future
+   global length-recomputation pass).
 
 10. Bit-Packed Matrix-Free Sequence Distances
 ---------------------------------------------

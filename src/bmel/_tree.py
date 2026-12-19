@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ._io import read_newick, write_newick
+from ._io import _flatten_tree_root, read_newick, write_newick
 
 
 class Tree:
@@ -207,24 +207,15 @@ class Tree:
         Tree
             Converted tree rooted at ``ids[0]``.
         """
-        try:
-            from skbio.tree._me import _root_from_treenode
-        except ImportError as exc:
-            raise ImportError(
-                "Converting from `skbio.TreeNode` requires `scikit-bio` to be installed."
-            ) from exc
-        if ids is None:
-            ids = tuple(tip.name for tip in treenode.tips())
-        else:
-            ids = tuple(ids)
-        if any(nd.length is not None for nd in treenode.traverse()):
-            try:
-                topo, out_ids, lens = read_newick(str(treenode), ids=ids)
-                return cls(topo, out_ids, lens)
-            except ValueError:
-                pass
-        topo = _root_from_treenode(treenode, ids)
-        return cls(topo, ids)
+        if not (hasattr(treenode, "children") and hasattr(treenode, "parent")):
+            raise TypeError(
+                f"Expected a `skbio.TreeNode` object, got {type(treenode).__name__!r}."
+            )
+        root = treenode
+        while len(root.children) == 1 and root.name is None:
+            root = root.children[0]
+        topo, out_ids, lens = _flatten_tree_root(root, ids=ids)
+        return cls(topo, out_ids, lens)
 
     def __repr__(self) -> str:
         return f"Tree(n_taxa={self.n_taxa}, total_length={self.total_length:.6g})"

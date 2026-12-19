@@ -40,18 +40,18 @@ from ._c_radius_r import (
     ht_init_triplet,
     ht_rehash,
 )
-from ._lazy_dm import LazyDistanceMatrix
+from ._lazy_dm import LazyDistanceMatrix, _as_c_symmetric
 
 
 def _open_text_maybe_compressed(path: str | Path):
     p = str(path)
     if p.endswith(".gz"):
-        return gzip.open(p, "rt", encoding="ascii", errors="replace")
+        return gzip.open(p, "rt", encoding="utf-8", errors="replace")
     if p.endswith(".xz"):
-        return lzma.open(p, "rt", encoding="ascii", errors="replace")
+        return lzma.open(p, "rt", encoding="utf-8", errors="replace")
     if p.endswith(".bz2"):
-        return bz2.open(p, "rt", encoding="ascii", errors="replace")
-    return open(p, "rt", encoding="ascii", errors="replace")
+        return bz2.open(p, "rt", encoding="utf-8", errors="replace")
+    return open(p, "rt", encoding="utf-8", errors="replace")
 
 
 def _next_pow2(x: int) -> int:
@@ -72,22 +72,26 @@ def iter_phylip_lower_rows(
 
     Yields `(m, row_iter)` where `m` is the taxon count and `row_iter` yields
     `(k, taxon_id, row_prefix_ndarray)` for `k = 0 .. m - 1`, where
-    `row_prefix_ndarray` is a 1D `ndarray` of length `k` containing
-    `d(k, 0 .. k - 1)`.
+    `row_prefix_ndarray` is a 1D `ndarray` view of length `k` containing
+    `d(k, 0 .. k - 1)`. Note that the underlying row buffer is reused across
+    iterations; callers that need to retain rows must copy them.
     """
     dtype = np.dtype(dtype)
     fh = _open_text_maybe_compressed(path)
 
     # Read header line (number of taxa)
-    m = None
-    for line in fh:
-        s = line.strip()
-        if s:
-            m = int(s.split()[0])
-            break
-    if m is None or m < 3:
+    try:
+        m = None
+        for line in fh:
+            s = line.strip()
+            if s:
+                m = int(s.split()[0])
+                break
+        if m is None or m < 2:
+            raise ValueError(f"Invalid PHYLIP distance matrix header in {path!r}: m={m}")
+    except Exception:
         fh.close()
-        raise ValueError(f"Invalid PHYLIP distance matrix header in {path!r}: m={m}")
+        raise
 
     def _row_gen():
         buf = np.empty(m, dtype=dtype)
@@ -227,6 +231,9 @@ def _bme_radius_r(
     if R_in < 2:
         raise ValueError(f"`radius` must be >= 2, got {R_in}.")
 
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
+
     source_kind = "dense"
     phylip_iter = None
     stream_ids = None
@@ -249,15 +256,22 @@ def _bme_radius_r(
             m = len(dm)
             source_kind = "lazy"
     else:
-        dm = np.ascontiguousarray(dm)
+        dm = np.asarray(dm)
+        if dm.ndim != 2 or dm.shape[0] != dm.shape[1]:
+            raise ValueError(
+                f"Distance matrix must be square 2D, got shape {dm.shape}."
+            )
+        dm = _as_c_symmetric(dm)
         dtype = dm.dtype
-        if dtype not in (np.float32, np.float64):
-            dm = dm.astype(np.float64, copy=False)
-            dtype = dm.dtype
         m = dm.shape[0]
         source_kind = "dense"
 
+    if source_kind == "dense" and m > 0 and not np.all(np.isfinite(dm.diagonal())):
+        raise ValueError("Non-finite distance encountered on distance matrix diagonal.")
+
     if m < 3:
+        if phylip_iter is not None:
+            phylip_iter.close()
         raise ValueError("Distance matrix must contain at least 3 taxa.")
 
     # Effective radius: dist_sub(u, v) <= m on any m-taxon binary tree
@@ -265,7 +279,7 @@ def _bme_radius_r(
 
     N = 2 * m - 3
     max_t = get_num_threads()
-    avail_threads = max_t if threads is None else max(1, min(int(threads), max_t))
+    avail_threads = max_t if threads is None else min(int(threads), max_t)
 
     if avail_threads <= 1 or not parallel:
         num_threads = 1
@@ -298,234 +312,238 @@ def _bme_radius_r(
     ad2 = np.empty((2, N), dtype=dtype)
     ad2[0, 0] = ad2[1, 0] = 0.0
 
-    # Read initial triplet distances (strictly single-pass for PHYLIP!)
-    if source_kind == "phylip":
-        _, id0, _ = next(phylip_iter)
-        _, id1, row1 = next(phylip_iter)
-        d01 = float(row1[0])
-        _, id2, row2 = next(phylip_iter)
-        d02 = float(row2[0])
-        d12 = float(row2[1])
-        stream_ids.extend((id0, id1, id2))
-    else:
-        d01 = float(dm[0, 1])
-        d02 = float(dm[0, 2])
-        d12 = float(dm[1, 2])
-
-    if math.isnan(d12) or math.isnan(d01) or math.isnan(d02):
-        if phylip_iter is not None:
-            phylip_iter.close()
-        raise ValueError(
-            "Distance matrix contains NaN in initial triplet (taxa 0..2). "
-            "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
-            "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
-        )
-    ad2[0, 1] = ad2[0, 2] = d12
-    ad2[1, 1] = d01
-    ad2[1, 2] = d02
-
-    # O(n) taxon-to-subtree balanced average distances
-    adk = np.empty((2, N), dtype=dtype)
-
-    # Branch length changes / final branch lengths
-    lens = np.empty(N, dtype=dtype)
-    lens[0] = 0.0
-
-    # Precomputed negative powers of 2
-    npots = np.ldexp(dtype.type(1.0), -np.arange(max(m + 2, R + 4), dtype=np.int32))
-
-    # Flat open-addressing hash table for sparse Delta_R
-    # Estimate initial capacity: ~min(N * 2^(R/2), N^2/2) * 2, capped sensibly
-    est_per_taxon = min(N, int(2.0 ** (0.5 * min(R, 20)) * 3.5) + 8)
-    est_entries = min(N * N // 2 + 16, m * est_per_taxon)
-    # Start modest so small trees stay L1/L2-hot and grow smoothly if needed
-    cap = _next_pow2(max(256, min(est_entries * 2, max(4096, m * 64))))
-    keys = np.zeros(cap, dtype=np.uint64)
-    vals = np.empty(cap, dtype=dtype)
-    n_live, n_used = ht_init_triplet(keys, vals, dtype.type(d01), dtype.type(d02), dtype.type(d12))
-    n_rehashes = 0
-
-    if _step_callback is not None:
-        _step_callback(2, 3, tree, order, keys, vals, n_live)
-
-    # Preallocated local-ball scratch arrays for bal_radius_r_step3
-    r_bound = min(R, N)
-    ball_cap = min(N + 4, (1 << min(R, 24)) + 4)
-    ancs = np.empty(r_bound + 4, dtype=np.intp)
-    dfs_node = np.empty(2 * r_bound + 8, dtype=np.intp)
-    dfs_depth = np.empty(2 * r_bound + 8, dtype=np.intp)
-    anc_stack = np.empty(r_bound + 4, dtype=np.intp)
-    low_nodes = np.empty(ball_cap, dtype=np.intp)
-    low_depths = np.empty(ball_cap, dtype=np.intp)
-    up_nodes = np.empty(ball_cap, dtype=np.intp)
-    up_dups = np.empty(ball_cap, dtype=np.intp)
-    low_counts = np.empty(R + 2, dtype=np.intp)
-    low_offsets = np.empty(R + 2, dtype=np.intp)
-    low_sorted = np.empty(ball_cap, dtype=np.intp)
-
-    # Reusable O(n) clade-chunk scratch arrays for Step 1+2
-    if num_threads > 1 and tree_par_th <= N:
-        clade_starts = np.empty(N, dtype=np.intp)
-        clade_ends = np.empty(N, dtype=np.intp)
-        clade_voff = np.empty(N, dtype=np.intp)
-        chunk_bounds = np.empty(N + 1, dtype=np.intp)
-        trunk_idx = np.empty(N, dtype=np.intp)
-        trunk_voff = np.empty(N, dtype=np.intp)
-        chunk_min_i = np.empty(N, dtype=np.intp)
-        chunk_min_len = np.empty(N, dtype=dtype)
-    else:
-        clade_starts = np.empty(1, dtype=np.intp)
-        clade_ends = np.empty(1, dtype=np.intp)
-        clade_voff = np.empty(1, dtype=np.intp)
-        chunk_bounds = np.empty(2, dtype=np.intp)
-        trunk_idx = np.empty(1, dtype=np.intp)
-        trunk_voff = np.empty(1, dtype=np.intp)
-        chunk_min_i = np.empty(1, dtype=np.intp)
-        chunk_min_len = np.empty(1, dtype=dtype)
-
-    dm_row_buf = np.empty(m, dtype=dtype) if source_kind == "lazy" else None
-    max_ball_new = 1 << min(R + 1, 25)
-
-    n = 3
-    for k in range(3, m):
-        # Step 1+2: single-pass fetch of row prefix d(k, 0..k-1)
-        if source_kind == "dense":
-            itag = bal_step12_fused(
-                n,
-                k,
-                dm,
-                ad2,
-                adk,
-                lens,
-                tree,
-                order,
-                sizes,
-                tree_par_th,
-                num_threads,
-                chunk_factor,
-                clade_starts,
-                clade_ends,
-                clade_voff,
-                chunk_bounds,
-                trunk_idx,
-                trunk_voff,
-                chunk_min_i,
-                chunk_min_len,
-            )
-        elif source_kind == "lazy":
-            dm_k = dm.row_prefix(k, k, out=dm_row_buf, threads=num_threads)
-            itag = bal_step12_fused_row(
-                n,
-                dm_k,
-                ad2,
-                adk,
-                lens,
-                tree,
-                order,
-                sizes,
-                tree_par_th,
-                num_threads,
-                chunk_factor,
-                clade_starts,
-                clade_ends,
-                clade_voff,
-                chunk_bounds,
-                trunk_idx,
-                trunk_voff,
-                chunk_min_i,
-                chunk_min_len,
-            )
+    try:
+        # Read initial triplet distances (strictly single-pass for PHYLIP!)
+        if source_kind == "phylip":
+            _, id0, _ = next(phylip_iter)
+            _, id1, row1 = next(phylip_iter)
+            d01 = float(row1[0])
+            _, id2, row2 = next(phylip_iter)
+            d02 = float(row2[0])
+            d12 = float(row2[1])
+            stream_ids.extend((id0, id1, id2))
         else:
-            _, tid, dm_k = next(phylip_iter)
-            stream_ids.append(tid)
-            itag = bal_step12_fused_row(
-                n,
-                dm_k,
-                ad2,
-                adk,
-                lens,
-                tree,
-                order,
-                sizes,
-                tree_par_th,
-                num_threads,
-                chunk_factor,
-                clade_starts,
-                clade_ends,
-                clade_voff,
-                chunk_bounds,
-                trunk_idx,
-                trunk_voff,
-                chunk_min_i,
-                chunk_min_len,
-            )
+            d01 = float(dm[0, 1])
+            d02 = float(dm[0, 2])
+            d12 = float(dm[1, 2])
 
-        if math.isnan(adk[0, 0]) or math.isnan(adk[1, 0]):
-            if phylip_iter is not None:
-                phylip_iter.close()
+        if not (math.isfinite(d12) and math.isfinite(d01) and math.isfinite(d02)):
             raise ValueError(
-                f"NaN distance encountered at taxon {k}. "
+                "Distance matrix contains non-finite (NaN or Inf) value in initial triplet (taxa 0..2). "
                 "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
                 "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
             )
+        ad2[0, 1] = ad2[0, 2] = d12
+        ad2[1, 1] = d01
+        ad2[1, 2] = d02
 
-        size_tag = sizes[order[itag]]
+        # O(n) taxon-to-subtree balanced average distances
+        adk = np.empty((2, N), dtype=dtype)
 
-        # Rehash / grow hash table before Step 3 so load+tombstones stays < 65%
-        max_step_new = 3 + 2 * min(n, max_ball_new)
-        if (n_used + max_step_new) * 100 >= cap * 65:
-            # Need new_cap large enough that live + max_step_new <= 45% of new_cap
-            min_needed = ((n_live + max_step_new) * 100) // 45 + 1
-            new_cap = _next_pow2(max(cap, min_needed))
-            # If tombstones alone pushed us over 65% while live entries fit comfortably
-            # in current `cap` (<= 45%), rehash at same `cap` to purge tombstones!
-            if (n_live + max_step_new) * 100 < cap * 45:
-                new_cap = cap
-            new_keys = np.zeros(new_cap, dtype=np.uint64)
-            new_vals = np.empty(new_cap, dtype=dtype)
-            n_live, n_used = ht_rehash(keys, vals, new_keys, new_vals)
-            keys = new_keys
-            vals = new_vals
-            cap = new_cap
-            n_rehashes += 1
+        # Branch length changes / final branch lengths
+        lens = np.empty(N, dtype=dtype)
+        lens[0] = 0.0
 
-        # Step 3: Local radius-R hash-table + ad2 update (ZERO distance reads!)
-        n_live, n_used = bal_radius_r_step3(
-            n,
-            itag,
-            R,
-            keys,
-            vals,
-            n_live,
-            n_used,
-            ad2,
-            adk,
-            tree,
-            order,
-            sizes,
-            npots,
-            ancs,
-            dfs_node,
-            dfs_depth,
-            anc_stack,
-            low_nodes,
-            low_depths,
-            up_nodes,
-            up_dups,
-            low_counts,
-            low_offsets,
-            low_sorted,
-        )
+        # Precomputed negative powers of 2
+        npots = np.ldexp(dtype.type(1.0), -np.arange(max(m + 2, R + 4), dtype=np.int32))
 
-        # Step 4: Insert taxon into flattened tree & preorder array
-        insert_taxon(k, itag, size_tag, tree, order)
-        n += 2
+        # Flat open-addressing hash table for sparse Delta_R
+        # Estimate initial capacity: ~min(N * 2^(R/2), N^2/2) * 2, capped sensibly
+        est_per_taxon = min(N, int(2.0 ** (0.5 * min(R, 20)) * 3.5) + 8)
+        est_entries = min(N * N // 2 + 16, m * est_per_taxon)
+        # Start modest so small trees stay L1/L2-hot and grow smoothly if needed
+        cap = _next_pow2(max(256, min(est_entries * 2, max(4096, m * 64))))
+        keys = np.zeros(cap, dtype=np.uint64)
+        vals = np.empty(cap, dtype=dtype)
+        n_live, n_used = ht_init_triplet(keys, vals, dtype.type(d01), dtype.type(d02), dtype.type(d12))
+        n_rehashes = 0
 
         if _step_callback is not None:
-            _step_callback(k, n, tree, order, keys, vals, n_live)
+            _step_callback(2, 3, tree, order, keys, vals, n_live)
+
+        # Preallocated local-ball scratch arrays for bal_radius_r_step3
+        r_bound = min(R, N)
+        ball_cap = min(N + 4, (1 << min(R, 60)) + 4)
+        ancs = np.empty(r_bound + 4, dtype=np.intp)
+        dfs_node = np.empty(2 * r_bound + 8, dtype=np.intp)
+        dfs_depth = np.empty(2 * r_bound + 8, dtype=np.intp)
+        anc_stack = np.empty(r_bound + 4, dtype=np.intp)
+        low_nodes = np.empty(ball_cap, dtype=np.intp)
+        low_depths = np.empty(ball_cap, dtype=np.intp)
+        up_nodes = np.empty(ball_cap, dtype=np.intp)
+        up_dups = np.empty(ball_cap, dtype=np.intp)
+        low_counts = np.empty(R + 2, dtype=np.intp)
+        low_offsets = np.empty(R + 2, dtype=np.intp)
+        low_sorted = np.empty(ball_cap, dtype=np.intp)
+
+        # Reusable O(n) clade-chunk scratch arrays for Step 1+2
+        if num_threads > 1 and tree_par_th <= N:
+            clade_starts = np.empty(N, dtype=np.intp)
+            clade_ends = np.empty(N, dtype=np.intp)
+            clade_voff = np.empty(N, dtype=np.intp)
+            chunk_bounds = np.empty(N + 1, dtype=np.intp)
+            trunk_idx = np.empty(N, dtype=np.intp)
+            trunk_voff = np.empty(N, dtype=np.intp)
+            chunk_min_i = np.empty(N, dtype=np.intp)
+            chunk_min_len = np.empty(N, dtype=dtype)
+        else:
+            clade_starts = np.empty(1, dtype=np.intp)
+            clade_ends = np.empty(1, dtype=np.intp)
+            clade_voff = np.empty(1, dtype=np.intp)
+            chunk_bounds = np.empty(2, dtype=np.intp)
+            trunk_idx = np.empty(1, dtype=np.intp)
+            trunk_voff = np.empty(1, dtype=np.intp)
+            chunk_min_i = np.empty(1, dtype=np.intp)
+            chunk_min_len = np.empty(1, dtype=dtype)
+
+        dm_row_buf = np.empty(m, dtype=dtype) if source_kind == "lazy" else None
+        max_ball_new = 1 << min(R + 1, 60)
+
+        n = 3
+        for k in range(3, m):
+            # Step 1+2: single-pass fetch of row prefix d(k, 0..k-1)
+            if source_kind == "dense":
+                itag = bal_step12_fused(
+                    n,
+                    k,
+                    dm,
+                    ad2,
+                    adk,
+                    lens,
+                    tree,
+                    order,
+                    sizes,
+                    tree_par_th,
+                    num_threads,
+                    chunk_factor,
+                    clade_starts,
+                    clade_ends,
+                    clade_voff,
+                    chunk_bounds,
+                    trunk_idx,
+                    trunk_voff,
+                    chunk_min_i,
+                    chunk_min_len,
+                )
+            elif source_kind == "lazy":
+                dm_k = dm.row_prefix(k, k, out=dm_row_buf, threads=num_threads)
+                itag = bal_step12_fused_row(
+                    n,
+                    dm_k,
+                    ad2,
+                    adk,
+                    lens,
+                    tree,
+                    order,
+                    sizes,
+                    tree_par_th,
+                    num_threads,
+                    chunk_factor,
+                    clade_starts,
+                    clade_ends,
+                    clade_voff,
+                    chunk_bounds,
+                    trunk_idx,
+                    trunk_voff,
+                    chunk_min_i,
+                    chunk_min_len,
+                )
+            else:
+                _, tid, dm_k = next(phylip_iter)
+                stream_ids.append(tid)
+                itag = bal_step12_fused_row(
+                    n,
+                    dm_k,
+                    ad2,
+                    adk,
+                    lens,
+                    tree,
+                    order,
+                    sizes,
+                    tree_par_th,
+                    num_threads,
+                    chunk_factor,
+                    clade_starts,
+                    clade_ends,
+                    clade_voff,
+                    chunk_bounds,
+                    trunk_idx,
+                    trunk_voff,
+                    chunk_min_i,
+                    chunk_min_len,
+                )
+
+            if not (math.isfinite(adk[0, 0]) and math.isfinite(adk[1, 0])):
+                raise ValueError(
+                    f"Non-finite (NaN or Inf) distance encountered at taxon {k}. "
+                    "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
+                    "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
+                )
+
+            size_tag = sizes[order[itag]]
+
+            # Rehash / grow hash table before Step 3 so load+tombstones stays < 65%
+            max_step_new = 3 + 2 * min(n, max_ball_new)
+            if (n_used + max_step_new) * 100 >= cap * 65:
+                # Need new_cap large enough that live + max_step_new <= 45% of new_cap
+                min_needed = ((n_live + max_step_new) * 100) // 45 + 1
+                new_cap = _next_pow2(max(cap, min_needed))
+                # If tombstones alone pushed us over 65% while live entries fit comfortably
+                # in current `cap` (<= 45%), rehash at same `cap` to purge tombstones!
+                if (n_live + max_step_new) * 100 < cap * 45:
+                    new_cap = cap
+                new_keys = np.zeros(new_cap, dtype=np.uint64)
+                new_vals = np.empty(new_cap, dtype=dtype)
+                n_live, n_used = ht_rehash(keys, vals, new_keys, new_vals)
+                keys = new_keys
+                vals = new_vals
+                cap = new_cap
+                n_rehashes += 1
+
+            # Step 3: Local radius-R hash-table + ad2 update (ZERO distance reads!)
+            n_live, n_used = bal_radius_r_step3(
+                n,
+                itag,
+                R,
+                keys,
+                vals,
+                n_live,
+                n_used,
+                ad2,
+                adk,
+                tree,
+                order,
+                sizes,
+                npots,
+                ancs,
+                dfs_node,
+                dfs_depth,
+                anc_stack,
+                low_nodes,
+                low_depths,
+                up_nodes,
+                up_dups,
+                low_counts,
+                low_offsets,
+                low_sorted,
+            )
+
+            # Step 4: Insert taxon into flattened tree & preorder array
+            insert_taxon(k, itag, size_tag, tree, order)
+            n += 2
+
+            if _step_callback is not None:
+                _step_callback(k, n, tree, order, keys, vals, n_live)
+    finally:
+        if phylip_iter is not None:
+            phylip_iter.close()
 
     # Final exact balanced branch lengths from `ad2` alone in O(n)
     bal_lengths_d2(lens, ad2, tree)
+    if not np.all(np.isfinite(lens)):
+        raise ValueError(
+            "Non-finite (NaN or Inf) branch length computed; check input distance matrix."
+        )
 
     if return_stats:
         stats = {

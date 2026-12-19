@@ -203,7 +203,7 @@ def reindex_preorder(
 
 
 def precompute_ad2_and_dv(
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] order,
     double[::1] dv1_sub,
@@ -215,8 +215,8 @@ def precompute_ad2_and_dv(
     cdef Py_ssize_t n = tree.shape[0]
     cdef Py_ssize_t i, u, lft, rgt
     cdef double d_c1_c2
-    cdef const floating* ad2l = &ad2[0, 0]
-    cdef const floating* ad2u = &ad2[1, 0]
+    cdef const double* ad2l = &ad2[0, 0]
+    cdef const double* ad2u = &ad2[1, 0]
     cdef const Py_ssize_t* tree_p = &tree[0, 0]
     cdef const Py_ssize_t* order_p = &order[0]
     cdef double* dv1_p = &dv1_sub[0]
@@ -342,8 +342,8 @@ cdef inline void _bspr_spine_ad2(
     const double* row_s0,
     const double* dv1_p,
     const double* dv2_p,
-    const floating* ad2l,
-    const floating* ad2u,
+    const double* ad2l,
+    const double* ad2u,
     Py_ssize_t max_dist,
     const Py_ssize_t* tree_p,
     Py_ssize_t* stk_node,
@@ -474,8 +474,8 @@ cdef inline void _sethi_ullman_clade(
     const Py_ssize_t* leaf_to_tile,
     const Py_ssize_t* tree_p,
     const Py_ssize_t* sizes_p,
-    const floating* ad2l,
-    const floating* ad2u,
+    const double* ad2l,
+    const double* ad2u,
     const double* dv1_p,
     const double* dv2_p,
     Py_ssize_t max_dist,
@@ -613,7 +613,7 @@ def hl_bspr_pass1_dense(
     const floating[:, ::1] dm,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] sizes,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const double[::1] dv1_sub,
     const double[::1] dv2_sub,
     Py_ssize_t max_dist,
@@ -651,8 +651,8 @@ def hl_bspr_pass1_dense(
     cdef const floating* dm_0 = &dm[0, 0]
     cdef const Py_ssize_t* tree_p = &tree[0, 0]
     cdef const Py_ssize_t* sizes_p = &sizes[0]
-    cdef const floating* ad2l = &ad2[0, 0]
-    cdef const floating* ad2u = &ad2[1, 0]
+    cdef const double* ad2l = &ad2[0, 0]
+    cdef const double* ad2u = &ad2[1, 0]
     cdef const double* dv1_p = &dv1_sub[0]
     cdef const double* dv2_p = &dv2_sub[0]
     cdef double* pool_0 = &thr_row_pools[0, 0, 0]
@@ -754,7 +754,7 @@ def hl_bspr_pass1_clade_tile(
     const Py_ssize_t[::1] leaf_to_tile,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] sizes,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const double[::1] dv1_sub,
     const double[::1] dv2_sub,
     Py_ssize_t max_dist,
@@ -794,7 +794,7 @@ def hl_bspr_pass1_skel_combine(
     Py_ssize_t u,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] sizes,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const double[::1] dv1_sub,
     const double[::1] dv2_sub,
     Py_ssize_t max_dist,
@@ -877,7 +877,7 @@ cdef inline void _pass2_eval_and_update_node(
     Py_ssize_t par,
     const Py_ssize_t* tree_p,
     const Py_ssize_t* sizes_p,
-    const floating* ad2u,
+    const double* ad2u,
     const double* dv1_p,
     const double* dv2_p,
     Py_ssize_t max_dist,
@@ -960,7 +960,7 @@ cdef inline void _pass2_single_node_dense(
     const Py_ssize_t* sizes_p,
     const Py_ssize_t* deeps_p,
     const double* npots_p,
-    const floating* ad2u,
+    const double* ad2u,
     const double* dv1_p,
     const double* dv2_p,
     Py_ssize_t max_dist,
@@ -1072,7 +1072,7 @@ def hl_bspr_pass2_dense(
     const Py_ssize_t[::1] sizes,
     const Py_ssize_t[::1] deeps,
     const double[::1] npots,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const double[::1] dv1_sub,
     const double[::1] dv2_sub,
     Py_ssize_t max_dist,
@@ -1115,7 +1115,7 @@ def hl_bspr_pass2_dense(
     cdef const Py_ssize_t* sizes_p = &sizes[0]
     cdef const Py_ssize_t* deeps_p = &deeps[0]
     cdef const double* npots_p = &npots[0]
-    cdef const floating* ad2u = &ad2[1, 0]
+    cdef const double* ad2u = &ad2[1, 0]
     cdef const double* dv1_p = &dv1_sub[0]
     cdef const double* dv2_p = &dv2_sub[0]
     cdef double* ru_p = &row_up[0]
@@ -1230,15 +1230,14 @@ def pass2_lazy_matvec_tile(
     const Py_ssize_t[::1] small_nodes_slice,
     const double[::1] small_w_slice,
     const Py_ssize_t[::1] large_nodes,
-    const Py_ssize_t[::1] large_taxa,
     const double[::1] large_w,
     Py_ssize_t n_large,
     double[::1] sib_vec,
 ):
-    """Accumulate one tile of rows from `LazyDistanceMatrix` into `sib_vec`."""
-    cdef Py_ssize_t m = dm_tile.shape[1]
+    """Accumulate one cross-block tile `(n_tile, n_large)` into `sib_vec`."""
+    cdef Py_ssize_t stride = dm_tile.shape[1]
     cdef Py_ssize_t i, j
-    cdef double wi, acc
+    cdef double wi, acc, d_val
     cdef const floating* tile_0 = &dm_tile[0, 0]
     cdef const floating* row_i
     cdef double* sv_p = &sib_vec[0]
@@ -1249,11 +1248,12 @@ def pass2_lazy_matvec_tile(
                 sv_p[large_nodes[j]] = 0.0
         for i in range(n_tile):
             wi = small_w_slice[i]
-            row_i = tile_0 + i * m
+            row_i = tile_0 + i * stride
             acc = 0.0
             for j in range(n_large):
-                sv_p[large_nodes[j]] += wi * <double>row_i[large_taxa[j]]
-                acc += large_w[j] * <double>row_i[large_taxa[j]]
+                d_val = <double>row_i[j]
+                sv_p[large_nodes[j]] += wi * d_val
+                acc += large_w[j] * d_val
             sv_p[small_nodes_slice[i]] = acc
 
 
@@ -1261,7 +1261,7 @@ def pass2_lazy_finish_node(
     Py_ssize_t par,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] sizes,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const double[::1] dv1_sub,
     const double[::1] dv2_sub,
     Py_ssize_t max_dist,
@@ -1442,8 +1442,8 @@ cdef inline void _bspr_spine_ht(
     uint64_t mask,
     const double* dv1_p,
     const double* dv2_p,
-    const floating* ad2l,
-    const floating* ad2u,
+    const double* ad2l,
+    const double* ad2u,
     Py_ssize_t max_dist,
     const Py_ssize_t* tree_p,
     Py_ssize_t* stk_node,
@@ -1504,7 +1504,7 @@ cdef inline void _bspr_spine_ht(
 def delta_r_bspr_search(
     const uint64_t[::1] keys,
     const floating[::1] vals,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const Py_ssize_t[:, ::1] tree,
     const double[::1] dv1_sub,
     const double[::1] dv2_sub,
@@ -1531,8 +1531,8 @@ def delta_r_bspr_search(
     cdef uint64_t mask = <uint64_t>(keys.shape[0] - 1)
     cdef const uint64_t* kp = &keys[0]
     cdef const floating* vp = &vals[0]
-    cdef const floating* ad2l = &ad2[0, 0]
-    cdef const floating* ad2u = &ad2[1, 0]
+    cdef const double* ad2l = &ad2[0, 0]
+    cdef const double* ad2u = &ad2[1, 0]
     cdef const Py_ssize_t* tree_p = &tree[0, 0]
     cdef const double* dv1_p = &dv1_sub[0]
     cdef const double* dv2_p = &dv2_sub[0]

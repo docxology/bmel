@@ -29,6 +29,7 @@ from ._c_lazy_dm import (
     compact_dna_bitplanes,
     condensed_row_block,
     condensed_row_prefix,
+    condensed_to_dense,
     dna_condensed_dm,
     dna_cross_block,
     dna_pair_dist,
@@ -84,9 +85,28 @@ def _resolve_threads(threads: int | None) -> int:
     if threads is None:
         return max_t
     t = int(threads)
-    if t <= 0:
-        return 1
+    if t < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
     return min(t, max_t)
+
+
+def _as_c_symmetric(arr: np.ndarray, dtype=None) -> np.ndarray:
+    """Return a C-contiguous 2D float32/float64 view of a symmetric matrix without copying F-order."""
+    if dtype is not None:
+        dt = np.dtype(dtype)
+        if arr.dtype == dt:
+            if arr.flags["C_CONTIGUOUS"]:
+                return arr
+            if arr.flags["F_CONTIGUOUS"]:
+                return arr.T
+        return np.ascontiguousarray(arr, dtype=dt)
+    if arr.dtype not in (np.float32, np.float64):
+        return np.ascontiguousarray(arr, dtype=np.float64)
+    if arr.flags["C_CONTIGUOUS"]:
+        return arr
+    if arr.flags["F_CONTIGUOUS"]:
+        return arr.T
+    return np.ascontiguousarray(arr)
 
 
 def _open_binary(path: Path):
@@ -112,8 +132,10 @@ def _iter_fasta_bytes(path: Path):
             if line[0] == 62:  # '>'
                 if seq_id is not None:
                     yield seq_id, b"".join(chunks)
-                header = line[1:].split(None, 1)[0]
-                seq_id = header.decode("ascii", errors="replace")
+                parts = line[1:].split(None, 1)
+                if not parts:
+                    raise ValueError("Empty FASTA header ('>') encountered.")
+                seq_id = parts[0].decode("utf-8", errors="replace")
                 chunks = []
             else:
                 chunks.append(line)
@@ -402,15 +424,8 @@ class LazyDistanceMatrix:
         arr = np.asarray(data)
         if arr.ndim != 2 or arr.shape[0] != arr.shape[1]:
             raise ValueError("Dense distance matrix must be square 2D.")
-        if dtype is not None:
-            dt = np.dtype(dtype)
-            arr = np.ascontiguousarray(arr, dtype=dt)
-        else:
-            if arr.dtype not in (np.float32, np.float64):
-                arr = np.ascontiguousarray(arr, dtype=np.float64)
-            elif not arr.flags["C_CONTIGUOUS"]:
-                arr = np.ascontiguousarray(arr)
-            dt = arr.dtype
+        arr = _as_c_symmetric(arr, dtype=dtype)
+        dt = arr.dtype
         return cls(
             None,
             "dense",
@@ -520,9 +535,17 @@ class LazyDistanceMatrix:
                 f"Unsupported MSA metric {metric!r}. Choose from "
                 "'pdist', 'jc69', 'k2p', 'f81', 'jc20', 'hamming'."
             )
-        if gamma is not None and not (gamma > 0.0):
-            raise ValueError("Parameter 'gamma' must be a positive number.")
-        if max_dist is not None and (math.isnan(max_dist) or not (max_dist > 0.0)):
+        if seqtype is not None:
+            st_check = str(seqtype).lower()
+            if st_check not in ("nucl", "dna", "rna", "protein", "generic"):
+                raise ValueError(
+                    f"Unsupported seqtype {seqtype!r}. Choose from "
+                    "'nucl', 'dna', 'rna', 'protein', 'generic'."
+                )
+            seqtype = st_check
+        if gamma is not None and not (math.isfinite(gamma) and gamma > 0.0):
+            raise ValueError("Parameter 'gamma' must be a positive finite number.")
+        if max_dist is not None and not (math.isfinite(max_dist) and max_dist > 0.0):
             raise ValueError("Parameter 'max_dist' must be a positive finite number.")
         gamma_val = 0.0 if gamma is None else float(gamma)
         nan_fill_val = float("nan") if max_dist is None else float(max_dist)
@@ -546,6 +569,10 @@ class LazyDistanceMatrix:
             path = Path(source)
             ci = True if case_insensitive is None else bool(case_insensitive)
             st = (seqtype or "nucl").lower()
+            if metric_l in ("jc69", "k2p", "f81") and st not in ("dna", "rna", "nucl"):
+                raise TypeError(f"Metric {metric_l!r} requires nucleotide sequences, not {st!r}.")
+            if metric_l == "jc20" and st != "protein":
+                raise TypeError(f"Metric 'jc20' requires protein sequences, not {st!r}.")
 
             fmt = format.lower()
             if fmt == "auto":
@@ -681,9 +708,14 @@ class LazyDistanceMatrix:
                     coef = float("nan")
             else:
                 f = np.asarray(freqs, dtype=np.float64)
-                if f.shape != (4,) or np.any(f < 0.0) or not np.isclose(f.sum(), 1.0):
+                if (
+                    f.shape != (4,)
+                    or not np.all(np.isfinite(f))
+                    or np.any(f < 0.0)
+                    or not np.isclose(f.sum(), 1.0)
+                ):
                     raise ValueError("`freqs` must be 4 non-negative floats summing to 1.0.")
-                coef = float(1.0 - np.sum(f * f))
+                coef = max(0.0, float(1.0 - np.sum(f * f)))
         else:
             raise ValueError(f"Unsupported DNA/RNA metric {metric_l!r}.")
 
@@ -752,30 +784,37 @@ class LazyDistanceMatrix:
         )
         m = metric.lower()
         if m == "aitchison":
-            if np.any(arr <= 0):
-                raise ValueError("Aitchison distance requires strictly positive compositions.")
-            log_x = np.log(arr.astype(np.float64, copy=False))
-            clr = log_x - log_x.mean(axis=1, keepdims=True)
-            arr_c = np.ascontiguousarray(clr, dtype=dt)
+            if not np.all(np.isfinite(arr)) or np.any(arr <= 0):
+                raise ValueError(
+                    "Aitchison distance requires strictly positive finite compositions."
+                )
+            if arr.shape[1] == 0:
+                arr_c = np.empty(arr.shape, dtype=dt)
+            else:
+                log_x = np.log(arr.astype(np.float64, copy=False))
+                clr = log_x - log_x.mean(axis=1, keepdims=True)
+                arr_c = np.ascontiguousarray(clr, dtype=dt)
             mcode = FEAT_EUCLIDEAN
             norms = np.empty(0, dtype=dt)
         elif m in ("sqeuclidean", "euclidean", "cosine"):
-            arr_c = np.ascontiguousarray(arr, dtype=dt)
             if m == "sqeuclidean":
+                arr_c = np.ascontiguousarray(arr, dtype=dt)
                 mcode = FEAT_SQEUCLIDEAN
                 norms = np.empty(0, dtype=dt)
             elif m == "euclidean":
+                arr_c = np.ascontiguousarray(arr, dtype=dt)
                 mcode = FEAT_EUCLIDEAN
                 norms = np.empty(0, dtype=dt)
             else:
                 mcode = FEAT_COSINE
-                raw_norms = np.linalg.norm(arr_c, axis=1)
-                nonzero = raw_norms > 0
-                # Pre-normalize non-zero rows once so O(n^2) cosine needs zero divisions
-                arr_norm = np.zeros_like(arr_c)
+                # Normalize in float64 before casting to prevent float32 overflow/underflow
+                arr64 = np.asarray(arr, dtype=np.float64)
+                raw_norms = np.linalg.norm(arr64, axis=1)
+                nonzero = np.isfinite(raw_norms) & (raw_norms > 0.0)
+                arr_norm64 = np.zeros_like(arr64)
                 if np.any(nonzero):
-                    arr_norm[nonzero] = arr_c[nonzero] / raw_norms[nonzero, None]
-                arr_c = np.ascontiguousarray(arr_norm, dtype=dt)
+                    arr_norm64[nonzero] = arr64[nonzero] / raw_norms[nonzero, None]
+                arr_c = np.ascontiguousarray(arr_norm64, dtype=dt)
                 norms = np.ascontiguousarray(nonzero.astype(dt), dtype=dt)
         else:
             raise ValueError(
@@ -878,6 +917,26 @@ class LazyDistanceMatrix:
     # Hot-path row & block accessors (used directly by `_bme_dfree`)
     # ------------------------------------------------------------------
 
+    def _normalize_indices(
+        self, indices: Sequence[int] | np.ndarray, name: str
+    ) -> np.ndarray:
+        """Validate 1D indices, normalizing negative values and checking bounds."""
+        arr = np.ascontiguousarray(indices, dtype=np.intp)
+        if arr.ndim != 1:
+            raise ValueError(f"`{name}` must be 1D.")
+        if arr.shape[0] > 0:
+            mn = int(arr.min())
+            if mn < 0:
+                arr = np.ascontiguousarray(
+                    np.where(arr < 0, arr + self._n, arr), dtype=np.intp
+                )
+                mn = int(arr.min())
+            if mn < 0 or int(arr.max()) >= self._n:
+                raise IndexError(
+                    f"`{name}` contains index out of range [0, {self._n})."
+                )
+        return arr
+
     def row_prefix(
         self,
         row: int,
@@ -888,9 +947,10 @@ class LazyDistanceMatrix:
         """Return 1D C-contiguous array `d(row, 0 .. stop - 1)`.
 
         For dense arrays (and lower-triangular condensed arrays when `stop <= row`),
-        returns a zero-copy view when `out is None`.
+        returns a zero-copy read-only view when `out is None`.
         """
         n = self._n
+        row = int(row)
         if row < 0:
             row += n
         if row < 0 or row >= n:
@@ -906,18 +966,52 @@ class LazyDistanceMatrix:
         if b == "dense":
             view = st["data"][row, :stop_i]
             if out is None:
-                return view
+                ro = view.view()
+                ro.setflags(write=False)
+                return ro
+            if out.ndim != 1 or out.shape[0] < stop_i:
+                raise ValueError(
+                    f"`out` must be 1D with length >= {stop_i}, got shape {out.shape}."
+                )
+            if out.dtype != self._dtype:
+                raise ValueError(
+                    f"`out` dtype {out.dtype} does not match matrix dtype {self._dtype}."
+                )
+            if not out.flags["WRITEABLE"]:
+                raise ValueError("`out` buffer is not writeable.")
             buf = out[:stop_i]
             buf[:] = view
             return buf
 
         if b == "condensed" and st["is_lower"] and stop_i <= row and out is None:
             off = (row * (row - 1)) >> 1
-            return st["data"][off : off + stop_i]
+            ro = st["data"][off : off + stop_i].view()
+            ro.setflags(write=False)
+            return ro
 
-        buf = np.empty(stop_i, dtype=self._dtype) if out is None else out[:stop_i]
+        out_view = None
+        if out is None:
+            buf = np.empty(stop_i, dtype=self._dtype)
+        else:
+            if out.ndim != 1 or out.shape[0] < stop_i:
+                raise ValueError(
+                    f"`out` must be 1D with length >= {stop_i}, got shape {out.shape}."
+                )
+            if out.dtype != self._dtype:
+                raise ValueError(
+                    f"`out` dtype {out.dtype} does not match matrix dtype {self._dtype}."
+                )
+            if not out.flags["WRITEABLE"]:
+                raise ValueError("`out` buffer is not writeable.")
+            out_view = out[:stop_i]
+            if out_view.flags["C_CONTIGUOUS"]:
+                buf = out_view
+                out_view = None
+            else:
+                buf = np.empty(stop_i, dtype=self._dtype)
+
         if stop_i == 0:
-            return buf
+            return out_view if out_view is not None else buf
 
         nt = _resolve_threads(threads)
         if b == "dna":
@@ -938,20 +1032,23 @@ class LazyDistanceMatrix:
             idx_map = st["idx"]
             buf[:] = st["data"][idx_map[row], idx_map[:stop_i]]
         elif b == "indexed_condensed":
-            idx_map = st["idx"]
-            orig_n = st["orig_n"]
-            r0 = int(idx_map[row])
-            cols = idx_map[:stop_i].astype(np.int64, copy=False)
-            lo = np.minimum(r0, cols)
-            hi = np.maximum(r0, cols)
-            eq = lo == hi
-            if st["is_lower"]:
-                pos = (hi * (hi - 1)) // 2 + lo
+            if st["data"].size == 0:
+                buf[:] = 0.0
             else:
-                pos = (lo * (2 * orig_n - 3 - lo)) // 2 - 1 + hi
-            pos = np.where(eq, 0, pos)
-            vals = st["data"][pos]
-            buf[:] = np.where(eq, 0.0, vals)
+                idx_map = st["idx"]
+                orig_n = st["orig_n"]
+                r0 = int(idx_map[row])
+                cols = idx_map[:stop_i].astype(np.int64, copy=False)
+                lo = np.minimum(r0, cols)
+                hi = np.maximum(r0, cols)
+                eq = lo == hi
+                if st["is_lower"]:
+                    pos = (hi * (hi - 1)) // 2 + lo
+                else:
+                    pos = (lo * (2 * orig_n - 3 - lo)) // 2 - 1 + hi
+                pos = np.where(eq, 0, pos)
+                vals = st["data"][pos]
+                buf[:] = np.where(eq, 0.0, vals)
         elif b == "virtual_anchor":
             if row == 0:
                 buf[0] = 0.0
@@ -975,8 +1072,13 @@ class LazyDistanceMatrix:
         elif b == "indexed_lazy":
             idx_map = st["idx"]
             base_dm = st["base"]
-            full_row = base_dm.row_prefix(int(idx_map[row]), len(base_dm), threads=nt)
-            buf[:] = full_row[idx_map[:stop_i]]
+            if stop_i < (len(base_dm) >> 1):
+                buf[:] = base_dm.cross_block(
+                    idx_map[row : row + 1], idx_map[:stop_i], threads=nt
+                )[0]
+            else:
+                full_row = base_dm.row_prefix(int(idx_map[row]), len(base_dm), threads=nt)
+                buf[:] = full_row[idx_map[:stop_i]]
         else:
             # Generic Python callable fallback
             data = st["data"]
@@ -987,6 +1089,9 @@ class LazyDistanceMatrix:
             buf[:] = res
             if row < stop_i:
                 buf[row] = 0.0
+        if out_view is not None:
+            out_view[:] = buf
+            return out_view
         return buf
 
     def row_block(
@@ -998,24 +1103,36 @@ class LazyDistanceMatrix:
     ) -> np.ndarray:
         """Return 2D C-contiguous array of shape `(len(rows), stop)` with `d(rows[a], j)`."""
         n = self._n
-        rows_arr = np.ascontiguousarray(rows, dtype=np.intp)
-        if rows_arr.ndim != 1:
-            raise ValueError("`rows` must be 1D.")
+        rows_arr = self._normalize_indices(rows, "rows")
         n_rows = int(rows_arr.shape[0])
         stop_i = n if stop is None else int(stop)
         if stop_i < 0:
             stop_i += n
         stop_i = max(0, min(stop_i, n))
 
+        out_view = None
         if out is None:
             buf = np.empty((n_rows, stop_i), dtype=self._dtype)
         else:
-            buf = out[:n_rows, :stop_i]
-            if not buf.flags["C_CONTIGUOUS"]:
+            if out.ndim != 2 or out.shape[0] < n_rows or out.shape[1] < stop_i:
+                raise ValueError(
+                    f"`out` must be 2D with shape >= ({n_rows}, {stop_i}), got {out.shape}."
+                )
+            if out.dtype != self._dtype:
+                raise ValueError(
+                    f"`out` dtype {out.dtype} does not match matrix dtype {self._dtype}."
+                )
+            if not out.flags["WRITEABLE"]:
+                raise ValueError("`out` buffer is not writeable.")
+            out_view = out[:n_rows, :stop_i]
+            if out_view.flags["C_CONTIGUOUS"]:
+                buf = out_view
+                out_view = None
+            else:
                 buf = np.empty((n_rows, stop_i), dtype=self._dtype)
 
         if n_rows == 0 or stop_i == 0:
-            return buf
+            return out_view if out_view is not None else buf
 
         st = self._state
         b = self._backend
@@ -1047,20 +1164,23 @@ class LazyDistanceMatrix:
             orig_c = idx_map[:stop_i]
             buf[:] = st["data"][orig_r[:, None], orig_c[None, :]]
         elif b == "indexed_condensed":
-            idx_map = st["idx"]
-            orig_n = st["orig_n"]
-            orig_r = idx_map[rows_arr].astype(np.int64, copy=False)[:, None]
-            orig_c = idx_map[:stop_i].astype(np.int64, copy=False)[None, :]
-            lo = np.minimum(orig_r, orig_c)
-            hi = np.maximum(orig_r, orig_c)
-            eq = lo == hi
-            if st["is_lower"]:
-                pos = (hi * (hi - 1)) // 2 + lo
+            if st["data"].size == 0:
+                buf[:] = 0.0
             else:
-                pos = (lo * (2 * orig_n - 3 - lo)) // 2 - 1 + hi
-            pos = np.where(eq, 0, pos)
-            vals = st["data"][pos]
-            buf[:] = np.where(eq, 0.0, vals)
+                idx_map = st["idx"]
+                orig_n = st["orig_n"]
+                orig_r = idx_map[rows_arr].astype(np.int64, copy=False)[:, None]
+                orig_c = idx_map[:stop_i].astype(np.int64, copy=False)[None, :]
+                lo = np.minimum(orig_r, orig_c)
+                hi = np.maximum(orig_r, orig_c)
+                eq = lo == hi
+                if st["is_lower"]:
+                    pos = (hi * (hi - 1)) // 2 + lo
+                else:
+                    pos = (lo * (2 * orig_n - 3 - lo)) // 2 - 1 + hi
+                pos = np.where(eq, 0, pos)
+                vals = st["data"][pos]
+                buf[:] = np.where(eq, 0.0, vals)
         elif b == "virtual_anchor":
             q_mask = rows_arr >= 2
             if not np.all(q_mask):
@@ -1081,8 +1201,7 @@ class LazyDistanceMatrix:
             base_dm = st["base"]
             orig_r = idx_map[rows_arr]
             orig_c = idx_map[:stop_i]
-            full_blk = base_dm.row_block(orig_r, len(base_dm), threads=nt)
-            buf[:] = full_blk[:, orig_c]
+            buf[:] = base_dm.cross_block(orig_r, orig_c, threads=nt)
         else:
             data = st["data"]
             func = st["func"]
@@ -1093,6 +1212,9 @@ class LazyDistanceMatrix:
             for a_i, r_i in enumerate(rows_arr):
                 if 0 <= r_i < stop_i:
                     buf[a_i, r_i] = 0.0
+        if out_view is not None:
+            out_view[:] = buf
+            return out_view
         return buf
 
     def cross_block(
@@ -1111,22 +1233,42 @@ class LazyDistanceMatrix:
         keep the small column subset contiguous in L3 cache across repeated
         query tiles (e.g., placing millions of queries onto a backbone).
         """
-        rows_arr = np.ascontiguousarray(rows, dtype=np.intp)
-        cols_arr = np.ascontiguousarray(cols, dtype=np.intp)
-        if rows_arr.ndim != 1 or cols_arr.ndim != 1:
-            raise ValueError("`rows` and `cols` must be 1D.")
+        rows_arr = self._normalize_indices(rows, "rows")
+        cols_arr = self._normalize_indices(cols, "cols")
         n_rows = int(rows_arr.shape[0])
         n_cols = int(cols_arr.shape[0])
 
+        out_view = None
         if out is None:
             buf = np.empty((n_rows, n_cols), dtype=self._dtype)
         else:
-            buf = out[:n_rows, :n_cols]
-            if not buf.flags["C_CONTIGUOUS"]:
+            if out.ndim != 2 or out.shape[0] < n_rows or out.shape[1] < n_cols:
+                raise ValueError(
+                    f"`out` must be 2D with shape >= ({n_rows}, {n_cols}), got {out.shape}."
+                )
+            if out.dtype != self._dtype:
+                raise ValueError(
+                    f"`out` dtype {out.dtype} does not match matrix dtype {self._dtype}."
+                )
+            if not out.flags["WRITEABLE"]:
+                raise ValueError("`out` buffer is not writeable.")
+            out_view = out[:n_rows, :n_cols]
+            if out_view.flags["C_CONTIGUOUS"]:
+                buf = out_view
+                out_view = None
+            else:
                 buf = np.empty((n_rows, n_cols), dtype=self._dtype)
 
+        if col_dm is not None:
+            if not isinstance(col_dm, LazyDistanceMatrix):
+                raise TypeError("`col_dm` must be a LazyDistanceMatrix instance.")
+            if len(col_dm) != n_cols:
+                raise ValueError(
+                    f"`col_dm` length ({len(col_dm)}) does not match len(cols) ({n_cols})."
+                )
+
         if n_rows == 0 or n_cols == 0:
-            return buf
+            return out_view if out_view is not None else buf
 
         st = self._state
         b = self._backend
@@ -1140,49 +1282,76 @@ class LazyDistanceMatrix:
             orig_c = idx_map[cols_arr]
             buf[:] = st["data"][orig_r[:, None], orig_c[None, :]]
         elif b in ("condensed", "indexed_condensed"):
-            if b == "indexed_condensed":
-                idx_map = st["idx"]
-                orig_n = st["orig_n"]
-                orig_r = idx_map[rows_arr].astype(np.int64, copy=False)[:, None]
-                orig_c = idx_map[cols_arr].astype(np.int64, copy=False)[None, :]
+            if st["data"].size == 0:
+                buf[:] = 0.0
             else:
-                orig_n = self._n
-                orig_r = rows_arr.astype(np.int64, copy=False)[:, None]
-                orig_c = cols_arr.astype(np.int64, copy=False)[None, :]
-            lo = np.minimum(orig_r, orig_c)
-            hi = np.maximum(orig_r, orig_c)
-            eq = lo == hi
-            if st["is_lower"]:
-                pos = (hi * (hi - 1)) // 2 + lo
-            else:
-                pos = (lo * (2 * orig_n - 3 - lo)) // 2 - 1 + hi
-            pos = np.where(eq, 0, pos)
-            vals = st["data"][pos]
-            buf[:] = np.where(eq, 0.0, vals)
+                if b == "indexed_condensed":
+                    idx_map = st["idx"]
+                    orig_n = st["orig_n"]
+                    orig_r = idx_map[rows_arr].astype(np.int64, copy=False)[:, None]
+                    orig_c = idx_map[cols_arr].astype(np.int64, copy=False)[None, :]
+                else:
+                    orig_n = self._n
+                    orig_r = rows_arr.astype(np.int64, copy=False)[:, None]
+                    orig_c = cols_arr.astype(np.int64, copy=False)[None, :]
+                lo = np.minimum(orig_r, orig_c)
+                hi = np.maximum(orig_r, orig_c)
+                eq = lo == hi
+                if st["is_lower"]:
+                    pos = (hi * (hi - 1)) // 2 + lo
+                else:
+                    pos = (lo * (2 * orig_n - 3 - lo)) // 2 - 1 + hi
+                pos = np.where(eq, 0, pos)
+                vals = st["data"][pos]
+                buf[:] = np.where(eq, 0.0, vals)
         elif b == "dna":
-            col_planes = (
-                col_dm._state["planes"]
-                if col_dm is not None and col_dm._backend == "dna"
-                else np.ascontiguousarray(st["planes"][cols_arr])
-            )
+            if col_dm is not None:
+                if (
+                    col_dm._backend != "dna"
+                    or col_dm._state["n_sites"] != st["n_sites"]
+                    or col_dm._state["has_valid"] != st["has_valid"]
+                    or col_dm._state["planes"].shape[1:] != st["planes"].shape[1:]
+                ):
+                    raise ValueError(
+                        "`col_dm` is incompatible with this DNA LazyDistanceMatrix."
+                    )
+                col_planes = col_dm._state["planes"]
+            else:
+                col_planes = np.ascontiguousarray(st["planes"][cols_arr])
             dna_cross_block(
                 st["planes"], col_planes, st["has_valid"], st["n_sites"],
                 rows_arr, cols_arr, n_rows, n_cols, buf,
                 st["metric_code"], st["coef"], st["gamma"], nt, st["nan_fill"],
             )
         elif b == "protein":
-            col_seqs = (
-                col_dm._state["seqs"]
-                if col_dm is not None and col_dm._backend == "protein"
-                else np.ascontiguousarray(st["seqs"][cols_arr])
-            )
+            if col_dm is not None:
+                if (
+                    col_dm._backend != "protein"
+                    or col_dm._state["has_valid"] != st["has_valid"]
+                    or col_dm._state["seqs"].shape[1] != st["seqs"].shape[1]
+                ):
+                    raise ValueError(
+                        "`col_dm` is incompatible with this protein LazyDistanceMatrix."
+                    )
+                col_seqs = col_dm._state["seqs"]
+            else:
+                col_seqs = np.ascontiguousarray(st["seqs"][cols_arr])
             prot_cross_block(
                 st["seqs"], col_seqs, st["has_valid"],
                 rows_arr, cols_arr, n_rows, n_cols, buf,
                 st["metric_code"], st["coef"], st["gamma"], nt, st["nan_fill"],
             )
         elif b == "features":
-            if col_dm is not None and col_dm._backend == "features":
+            if col_dm is not None:
+                if (
+                    col_dm._backend != "features"
+                    or col_dm._state["X"].shape[1] != st["X"].shape[1]
+                    or col_dm._state["X"].dtype != st["X"].dtype
+                    or (col_dm._state["norms"].size == 0) != (st["norms"].size == 0)
+                ):
+                    raise ValueError(
+                        "`col_dm` is incompatible with this feature LazyDistanceMatrix."
+                    )
                 col_X = col_dm._state["X"]
                 col_norms = col_dm._state["norms"]
             else:
@@ -1267,6 +1436,9 @@ class LazyDistanceMatrix:
             eq_mask = rows_arr[:, None] == cols_arr[None, :]
             if np.any(eq_mask):
                 buf[eq_mask] = 0.0
+        if out_view is not None:
+            out_view[:] = buf
+            return out_view
         return buf
 
     # ------------------------------------------------------------------
@@ -1275,12 +1447,18 @@ class LazyDistanceMatrix:
 
     def __getitem__(self, key):
         n = self._n
-        if isinstance(key, (int, np.integer)):
+        if isinstance(key, (int, np.integer)) and not isinstance(key, (bool, np.bool_)):
             return self.row_prefix(int(key), n)
 
         if isinstance(key, tuple) and len(key) == 2:
             rkey, ckey = key
-            if isinstance(rkey, (int, np.integer)) and isinstance(ckey, (int, np.integer)):
+            r_is_int = isinstance(rkey, (int, np.integer)) and not isinstance(
+                rkey, (bool, np.bool_)
+            )
+            c_is_int = isinstance(ckey, (int, np.integer)) and not isinstance(
+                ckey, (bool, np.bool_)
+            )
+            if r_is_int and c_is_int:
                 ri = int(rkey)
                 ci = int(ckey)
                 if ri < 0:
@@ -1356,7 +1534,7 @@ class LazyDistanceMatrix:
                 c_item = data[ci : ci + 1] if isinstance(data, np.ndarray) else [data[ci]]
                 return self._dtype.type(np.asarray(func(r_item, c_item)).reshape(-1)[0]).item()
 
-            if isinstance(rkey, (int, np.integer)):
+            if r_is_int:
                 if isinstance(ckey, slice) and ckey.start in (None, 0) and ckey.step in (None, 1):
                     return self.row_prefix(int(rkey), n if ckey.stop is None else ckey.stop)
                 full = self.row_prefix(int(rkey), n)
@@ -1365,8 +1543,15 @@ class LazyDistanceMatrix:
             if isinstance(rkey, slice):
                 r_idx = np.arange(*rkey.indices(n), dtype=np.intp)
             else:
-                r_idx = np.asarray(rkey, dtype=np.intp)
-                r_idx = np.where(r_idx < 0, r_idx + n, r_idx)
+                r_raw = np.asarray(rkey)
+                if r_raw.dtype == np.bool_:
+                    if r_raw.ndim != 1 or r_raw.shape[0] != n:
+                        raise IndexError(
+                            f"Boolean row mask must be 1D of length {n}, got shape {r_raw.shape}."
+                        )
+                    r_idx = np.flatnonzero(r_raw).astype(np.intp, copy=False)
+                else:
+                    r_idx = self._normalize_indices(r_raw, "rows")
 
             if isinstance(ckey, slice) and ckey.start in (None, 0) and ckey.step in (None, 1):
                 return self.row_block(r_idx, n if ckey.stop is None else ckey.stop)
@@ -1549,8 +1734,20 @@ class LazyDistanceMatrix:
                 if planes.shape[2] > 0
                 else np.empty((n, 0), dtype=np.uint8)
             )
+            if st["n_sites"] == 0:
+                mergeable = np.zeros(n, dtype=bool)
+            elif st["has_valid"]:
+                mergeable = np.any(planes[:, 2, :] != 0, axis=1)
+            else:
+                mergeable = np.ones(n, dtype=bool)
         elif b == "protein":
             raw = np.ascontiguousarray(st["seqs"], dtype=np.uint8)
+            if raw.shape[1] == 0:
+                mergeable = np.zeros(n, dtype=bool)
+            elif st["has_valid"]:
+                mergeable = np.any(raw != 0, axis=1)
+            else:
+                mergeable = np.ones(n, dtype=bool)
         elif b == "features":
             X = st["X"]
             # Normalize IEEE-754 -0.0 -> +0.0 without mutating st["X"]
@@ -1560,6 +1757,12 @@ class LazyDistanceMatrix:
                 if X_norm.shape[1] > 0
                 else np.empty((n, 0), dtype=np.uint8)
             )
+            mergeable = np.all(np.isfinite(X), axis=1)
+            if st["metric_code"] == FEAT_COSINE:
+                if X.shape[1] == 0:
+                    mergeable[:] = False
+                else:
+                    mergeable &= st["norms"] != 0
         else:
             raise ValueError(
                 f"`deduplicate()` is supported for raw-data backends "
@@ -1574,6 +1777,10 @@ class LazyDistanceMatrix:
         groups: list[list[int]] = []
 
         for i in range(n):
+            if not mergeable[i]:
+                rep_idx.append(i)
+                groups.append([i])
+                continue
             h = int(hashes[i])
             cand = buckets.get(h)
             matched = -1
@@ -1638,10 +1845,12 @@ class LazyDistanceMatrix:
         nt = _resolve_threads(threads)
         if self._backend in ("dna", "protein"):
             cond = self.to_condensed(threads=nt)
-            out = np.zeros((n, n), dtype=self._dtype)
-            iu, ju = np.triu_indices(n, 1)
-            out[iu, ju] = cond
-            out[ju, iu] = cond
+            out = np.empty((n, n), dtype=self._dtype)
+            condensed_to_dense(cond, n, False, out, nt)
+            return out
+        if self._backend == "condensed":
+            out = np.empty((n, n), dtype=self._dtype)
+            condensed_to_dense(self._state["data"], n, self._state["is_lower"], out, nt)
             return out
         out = np.empty((n, n), dtype=self._dtype)
         for i in range(n):

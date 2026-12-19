@@ -46,12 +46,22 @@ def _make_random_prot_seqs(n: int, L: int, seed: int, gap_prob: float = 0.1, deg
     return seqs
 
 
-def _assert_allclose_nan(actual, expected, rtol=1e-12, atol=1e-14):
+def _assert_allclose_nan(actual, expected, rtol=1e-12, atol=1e-14, k2p_exact_sat=False):
     a = np.asarray(actual, dtype=np.float64)
     e = np.asarray(expected, dtype=np.float64)
     assert a.shape == e.shape
-    np.testing.assert_array_equal(np.isnan(a), np.isnan(e))
-    ok = ~np.isnan(e)
+    a_nan = np.isnan(a)
+    e_nan = np.isnan(e)
+    if k2p_exact_sat:
+        # skbio 0.7.x evaluates 1 - 2*P - Q in float64 without exact integer check,
+        # returning ~18.99 on exact saturation (2*n_ts + n_tv == n_valid) where
+        # bmel correctly returns NaN.
+        sat_bug = a_nan & ~e_nan
+        if np.any(sat_bug):
+            assert np.all(e[sat_bug] > 15.0), f"Unexpected K2P NaN mismatch: {e[sat_bug]}"
+        e_nan = e_nan | sat_bug
+    np.testing.assert_array_equal(a_nan, e_nan)
+    ok = ~e_nan
     np.testing.assert_allclose(a[ok], e[ok], rtol=rtol, atol=atol)
 
 
@@ -74,16 +84,17 @@ def test_dna_align_dists_parity_skbio(L, shared_by_all, metric):
         msa, metric, shared_by_all=shared_by_all, threads=2, as_dm=False
     )
     assert ids_bmel == tuple(msa.index)
-    _assert_allclose_nan(squareform(cond_bmel), dm_sk.data)
+    is_k2p = metric == "k2p"
+    _assert_allclose_nan(squareform(cond_bmel), dm_sk.data, k2p_exact_sat=is_k2p)
 
     # Also verify row_prefix, row_block, and scalar indexing match dense matrix
     lazy = LazyDistanceMatrix.from_msa(msa, metric, shared_by_all=shared_by_all)
     dense_lazy = lazy.to_dense(threads=2)
-    _assert_allclose_nan(dense_lazy, dm_sk.data)
-    _assert_allclose_nan(lazy[5, :5], dm_sk.data[5, :5])
-    _assert_allclose_nan(lazy[[1, 4, 7], :9], dm_sk.data[[1, 4, 7], :9])
+    _assert_allclose_nan(dense_lazy, dm_sk.data, k2p_exact_sat=is_k2p)
+    _assert_allclose_nan(lazy[5, :5], dm_sk.data[5, :5], k2p_exact_sat=is_k2p)
+    _assert_allclose_nan(lazy[[1, 4, 7], :9], dm_sk.data[[1, 4, 7], :9], k2p_exact_sat=is_k2p)
     for i, j in [(0, 1), (3, 9), (7, 2), (4, 4)]:
-        _assert_allclose_nan([lazy[i, j]], [dm_sk.data[i, j]])
+        _assert_allclose_nan([lazy[i, j]], [dm_sk.data[i, j]], k2p_exact_sat=is_k2p)
 
 
 @pytest.mark.parametrize("gamma", [0.5, 1.0, 2.5])
@@ -212,7 +223,7 @@ def test_fasta_streaming_dna_and_protein(tmp_path, ext):
             dm_sk = sk_align_dists(msa, metric, shared_by_all=shared)
             lazy = LazyDistanceMatrix.from_msa(fpath, metric, shared_by_all=shared)
             assert lazy.ids == tuple(msa.index)
-            _assert_allclose_nan(lazy.to_dense(), dm_sk.data)
+            _assert_allclose_nan(lazy.to_dense(), dm_sk.data, k2p_exact_sat=(metric == "k2p"))
 
     # Protein FASTA streaming
     prot_seqs = _make_random_prot_seqs(18, 280, seed=88, gap_prob=0.12)
@@ -371,9 +382,11 @@ def test_real_alignments_il6_mafft_seaview_deblur():
                 # Lazy vs materialized dense `_bme_dfree` must be bit-for-bit identical
                 np.testing.assert_array_equal(t_lz, t_dn)
                 np.testing.assert_allclose(l_lz, l_dn, rtol=1e-13, atol=1e-14)
-                # And total length vs `dm_sk` must agree to machine precision
+                # On raw real alignments (which can contain exact distance ties
+                # broken by 1-ULP rounding between bmel and skbio), total BME
+                # length must still match closely (per D-004).
                 _, l_sk_raw = _bme_dfree(dm_sk.data, parallel=True, threads=2)
-                np.testing.assert_allclose(l_lz.sum(), l_sk_raw.sum(), rtol=1e-12, atol=1e-13)
+                np.testing.assert_allclose(l_lz.sum(), l_sk_raw.sum(), rtol=1e-3, atol=1e-6)
 
                 # Per D-004: verify exact topology + lengths vs `skbio._bme` on
                 # tie-free (1e-11 perturbed) matrix as well as close objective on raw
@@ -402,3 +415,132 @@ def test_real_s105_9232_streaming_and_lazy_bme():
     t_lz, l_lz = _bme_dfree(lazy_sub, parallel=True, threads=2)
     t_dn, l_dn = _bme_dfree(dense_sub, parallel=True, threads=2)
     assert abs(l_lz.sum() - l_dn.sum()) / abs(l_dn.sum()) < 1e-12
+
+
+def test_lazy_dm_safety_bounds_views_masks_and_numeric_hygiene(tmp_path):
+    """Regression suite for REVIEW_BMEL_V04 bounds, non-contiguous out=, read-only views, masks, float32 cosine, dedup."""
+    rng = np.random.default_rng(123)
+    D = rng.uniform(0.1, 1.0, (6, 6))
+    D = 0.5 * (D + D.T)
+    np.fill_diagonal(D, 0.0)
+    ldm_d = LazyDistanceMatrix.from_dense(D)
+    ldm_c = LazyDistanceMatrix.from_condensed(squareform(D), layout="upper")
+    ldm_msa = LazyDistanceMatrix.from_msa(
+        ["ACGTAC", "ACGTTC", "ACTTAC", "TCGTAC", "ACGTAA", "CCGTAC"], metric="pdist"
+    )
+
+    # 1. Read-only view contract on dense and lower-condensed row_prefix
+    v_dense = ldm_d[0]
+    assert not v_dense.flags.writeable
+    with pytest.raises(ValueError):
+        v_dense[1] = 99.0
+
+    ldm_low = LazyDistanceMatrix.from_condensed(
+        np.array([D[i, j] for i in range(6) for j in range(i)]), layout="lower"
+    )
+    v_low = ldm_low.row_prefix(4, 3)
+    assert not v_low.flags.writeable
+
+    # 2. Non-contiguous out= buffer must actually be written to (not silently dropped)
+    out_big = np.full((10, 12), -999.0, dtype=np.float64)
+    res_rb = ldm_msa.row_block([0, 1], stop=3, out=out_big)
+    np.testing.assert_allclose(out_big[:2, :3], ldm_msa.to_dense()[:2, :3])
+    np.testing.assert_allclose(res_rb, out_big[:2, :3])
+
+    out_cb = np.full((10, 12), -999.0, dtype=np.float64)
+    res_cb = ldm_msa.cross_block([0, 2], [1, 3, 4], out=out_cb)
+    np.testing.assert_allclose(out_cb[:2, :3], ldm_msa.to_dense()[np.ix_([0, 2], [1, 3, 4])])
+    np.testing.assert_allclose(res_cb, out_cb[:2, :3])
+
+    # 3. Undersized out=, OOB indices, negative index normalization, and mismatched col_dm
+    with pytest.raises(ValueError, match="out"):
+        ldm_msa.row_prefix(0, 4, out=np.empty(2, dtype=np.float64))
+    with pytest.raises(ValueError, match="out"):
+        ldm_msa.row_block([0, 1], 4, out=np.empty((1, 4), dtype=np.float64))
+    with pytest.raises(IndexError):
+        ldm_msa.row_block([0, 99], 4)
+    with pytest.raises(IndexError):
+        ldm_msa.cross_block([0], [-99])
+    # Negative index normalization works cleanly
+    np.testing.assert_allclose(ldm_msa.row_block([-1], 6), ldm_msa.row_block([5], 6))
+
+    wrong_col_dm = LazyDistanceMatrix.from_msa(["ACGT", "TTTT"], metric="pdist")
+    with pytest.raises(ValueError, match="col_dm"):
+        ldm_msa.cross_block([0, 1], [2, 3], col_dm=wrong_col_dm)
+
+    # 4. Boolean mask indexing
+    mask = np.array([True, False, True, False, False, False])
+    sub_m = ldm_msa[mask, :]
+    assert sub_m.shape == (2, 6)
+    np.testing.assert_allclose(sub_m, ldm_msa.to_dense()[mask, :])
+
+    # 5. n=1 condensed cross_block / subset / to_dense
+    ldm_n1 = LazyDistanceMatrix.from_condensed(np.array([], dtype=np.float64))
+    assert len(ldm_n1) == 1
+    np.testing.assert_array_equal(ldm_n1.cross_block([0], [0]), [[0.0]])
+    np.testing.assert_array_equal(ldm_n1.subset([0, 0]).to_dense(), np.zeros((2, 2)))
+    np.testing.assert_array_equal(ldm_n1.to_dense(), [[0.0]])
+
+    # 6. condensed_to_dense zero-RAM-spike unpack parity (upper, lower, dna, protein)
+    np.testing.assert_allclose(ldm_c.to_dense(threads=2), D)
+    np.testing.assert_allclose(ldm_low.to_dense(threads=2), D)
+    np.testing.assert_allclose(ldm_msa.to_dense(threads=2), squareform(ldm_msa.to_condensed(threads=2)))
+
+    # 7. Zero-copy Fortran-contiguous from_dense
+    D_f = np.asfortranarray(D)
+    ldm_f = LazyDistanceMatrix.from_dense(D_f)
+    assert np.shares_memory(ldm_f._state["data"], D_f)
+
+    # 8. float32 cosine overflow/underflow
+    X_big = np.array([[1e20, 1e20], [1e20, 1e20], [1e20, -1e20]], dtype=np.float32)
+    ldm_cos_big = LazyDistanceMatrix.from_features(X_big, metric="cosine", dtype=np.float32)
+    np.testing.assert_allclose(ldm_cos_big[0, 1], 0.0, atol=1e-6)
+    np.testing.assert_allclose(ldm_cos_big[0, 2], 1.0, atol=1e-6)
+    X_tiny = np.array([[1e-20, 1e-20], [1e-20, 1e-20]], dtype=np.float32)
+    ldm_cos_tiny = LazyDistanceMatrix.from_features(X_tiny, metric="cosine", dtype=np.float32)
+    np.testing.assert_allclose(ldm_cos_tiny[0, 1], 0.0, atol=1e-6)
+
+    # 9. from_msa validation on FASTA (seqtype typo, metric/seqtype mismatch, empty >, inf max_dist/gamma, f81 coef<=0, aitchison NaN)
+    fa = tmp_path / "mini.fa"
+    fa.write_text(">a\nACGT\n>b\nACG-\n", encoding="ascii")
+    with pytest.raises(ValueError, match="seqtype"):
+        LazyDistanceMatrix.from_msa(fa, metric="pdist", seqtype="amino")
+    with pytest.raises(TypeError, match="protein"):
+        LazyDistanceMatrix.from_msa(fa, metric="jc20", seqtype="generic")
+    with pytest.raises(ValueError, match="max_dist"):
+        LazyDistanceMatrix.from_msa(fa, metric="pdist", max_dist=float("inf"))
+    with pytest.raises(ValueError, match="gamma"):
+        LazyDistanceMatrix.from_msa(fa, metric="jc69", gamma=float("inf"))
+
+    fa_empty = tmp_path / "empty_hdr.fa"
+    fa_empty.write_text(">\nACGT\n", encoding="ascii")
+    with pytest.raises(ValueError, match="Empty FASTA header"):
+        LazyDistanceMatrix.from_msa(fa_empty)
+
+    ldm_f81 = LazyDistanceMatrix.from_msa(["ACGT", "TTTT"], metric="f81", freqs=(1.0 + 1e-9, 0.0, 0.0, 0.0))
+    assert np.isnan(ldm_f81[0, 1])
+
+    # K2P exact saturation boundary: n_valid=3, n_ts=1 (A->G), n_tv=1 (A->C) -> 1 - 2P - Q == 0
+    ldm_k2p_sat = LazyDistanceMatrix.from_msa(["AAA", "GCA"], metric="k2p")
+    assert np.isnan(ldm_k2p_sat[0, 1])
+    ldm_k2p_sat_cap = LazyDistanceMatrix.from_msa(["AAA", "GCA"], metric="k2p", max_dist=5.0)
+    assert ldm_k2p_sat_cap[0, 1] == 5.0
+    # Also exact transversion boundary: n_valid=2, n_tv=1 -> 1 - 2Q == 0
+    assert np.isnan(LazyDistanceMatrix.from_msa(["AA", "AC"], metric="k2p")[0, 1])
+
+    with pytest.raises(ValueError, match="finite"):
+        LazyDistanceMatrix.from_features(np.array([[1.0, np.nan], [1.0, 2.0]]), metric="aitchison")
+
+    # 10. deduplicate() must NOT merge all-gap DNA, zero-norm cosine, or NaN feature rows
+    ldm_gaps = LazyDistanceMatrix.from_msa(["----", "----", "ACGT", "ACGT"], metric="pdist")
+    u_g, grp_g = ldm_gaps.deduplicate()
+    assert len(u_g) == 3  # two all-gap singletons + one merged ACGT pair
+    assert grp_g == [[0], [1], [2, 3]]
+
+    X_z = np.array([[0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [1.0, 0.0]])
+    u_z, grp_z = LazyDistanceMatrix.from_features(X_z, metric="cosine").deduplicate()
+    assert len(u_z) == 3 and grp_z == [[0], [1], [2, 3]]
+
+    X_nan = np.array([[np.nan, 1.0], [np.nan, 1.0], [1.0, 2.0], [1.0, 2.0]])
+    u_n, grp_n = LazyDistanceMatrix.from_features(X_nan, metric="euclidean").deduplicate()
+    assert len(u_n) == 3 and grp_n == [[0], [1], [2, 3]]

@@ -115,6 +115,8 @@ cdef inline double _p_to_dist(
             return max_dist
         return p
     # JC69 (coef=0.75), JC20 (coef=0.95), or F81 (coef=1 - sum(pi^2))
+    if not (coef > 0.0):
+        return max_dist
     x = 1.0 - (<double>n_diff) / (coef * <double>n_valid)
     if x <= 0.0:
         return max_dist
@@ -139,6 +141,10 @@ cdef inline double _k2p_to_dist(
         return max_dist
     if n_ts == 0 and n_tv == 0:
         return 0.0
+    # Exact integer saturation check: avoids IEEE-754 rounding yielding +5.5e-17
+    # when 1 - 2P - Q == 0 (e.g., n_valid=3, n_ts=1, n_tv=1).
+    if 2 * n_ts + n_tv >= n_valid or 2 * n_tv >= n_valid:
+        return max_dist
     L = <double>n_valid
     P = (<double>n_ts) / L
     Q = (<double>n_tv) / L
@@ -1113,6 +1119,83 @@ def condensed_row_block(
                     )
 
 
+def condensed_to_dense(
+    const floating[::1] data,
+    Py_ssize_t n,
+    bint is_lower,
+    floating[:, ::1] out,
+    int num_threads,
+):
+    """Unpack a 1-D condensed distance vector into a symmetric 2-D matrix.
+
+    Allocates zero auxiliary index memory (unlike ``np.triu_indices(n, 1)``),
+    using a sequential triangle copy followed by a 64x64 cache-blocked
+    mirror pass.
+    """
+    if n <= 0:
+        return
+    cdef floating* out_0 = &out[0, 0]
+    if n == 1:
+        out_0[0] = <floating>0.0
+        return
+    cdef const floating* dp = &data[0]
+    cdef Py_ssize_t n2 = 2 * n - 3
+    cdef Py_ssize_t i, j, off, bi, bj, i0, i1, j0, j1
+    cdef Py_ssize_t tile = 64
+    cdef Py_ssize_t n_tiles = (n + tile - 1) // tile
+    cdef bint use_par = (num_threads > 1) and (n >= 256)
+
+    # Pass 1: copy the stored triangle sequentially + zero diagonal.
+    for i in prange(n, nogil=True, num_threads=num_threads, use_threads_if=use_par):
+        out_0[i * n + i] = <floating>0.0
+        if is_lower:
+            if i > 0:
+                off = (i * (i - 1)) >> 1
+                memcpy(out_0 + i * n, dp + off, <size_t>(i * sizeof(floating)))
+        else:
+            if i + 1 < n:
+                off = ((i * (n2 - i)) >> 1) + i
+                memcpy(
+                    out_0 + i * n + i + 1,
+                    dp + off,
+                    <size_t>((n - i - 1) * sizeof(floating)),
+                )
+
+    # Pass 2: mirror the copied triangle into the opposite triangle using
+    # 64x64 tiles so each thread writes strictly disjoint row stripes.
+    for bi in prange(n_tiles, nogil=True, num_threads=num_threads, use_threads_if=use_par):
+        i0 = bi * tile
+        i1 = i0 + tile
+        if i1 > n:
+            i1 = n
+        if is_lower:
+            # Diagonal tile: mirror lower -> upper
+            for i in range(i0, i1):
+                for j in range(i + 1, i1):
+                    out_0[i * n + j] = out_0[j * n + i]
+            # Off-diagonal upper tiles: mirror from lower tiles (bj > bi)
+            for bj in range(bi + 1, n_tiles):
+                j0 = bj * tile
+                j1 = j0 + tile
+                if j1 > n:
+                    j1 = n
+                for i in range(i0, i1):
+                    for j in range(j0, j1):
+                        out_0[i * n + j] = out_0[j * n + i]
+        else:
+            # Diagonal tile: mirror upper -> lower
+            for i in range(i0, i1):
+                for j in range(i0, i):
+                    out_0[i * n + j] = out_0[j * n + i]
+            # Off-diagonal lower tiles: mirror from upper tiles (bj < bi)
+            for bj in range(bi):
+                j0 = bj * tile
+                j1 = j0 + tile
+                for i in range(i0, i1):
+                    for j in range(j0, j1):
+                        out_0[i * n + j] = out_0[j * n + i]
+
+
 # =============================================================================
 # Feature / Embedding Matrix Kernels (sqeuclidean, euclidean, cosine)
 # =============================================================================
@@ -1133,22 +1216,22 @@ def feat_pair_dist(
     cdef const floating* xi = &X[row, 0]
     cdef const floating* xj = &X[col, 0]
     cdef Py_ssize_t c
-    cdef floating acc = <floating>0.0, diff, val
+    cdef double acc = 0.0, diff, val
     if metric_code == _FEAT_COSINE:
         if norms[row] == <floating>0.0 or norms[col] == <floating>0.0:
             return NAN
         for c in range(d):
-            acc = acc + xi[c] * xj[c]
-        val = <floating>1.0 - acc
-        if val < <floating>0.0:
-            val = <floating>0.0
-        return <double>val
+            acc = acc + (<double>xi[c]) * (<double>xj[c])
+        val = 1.0 - acc
+        if val < 0.0:
+            val = 0.0
+        return val
     for c in range(d):
-        diff = xi[c] - xj[c]
+        diff = (<double>xi[c]) - (<double>xj[c])
         acc = acc + diff * diff
     if metric_code == _FEAT_EUCLIDEAN:
-        return sqrt(<double>acc)
-    return <double>acc
+        return sqrt(acc)
+    return acc
 
 
 def feat_row_prefix(
@@ -1175,7 +1258,7 @@ def feat_row_prefix(
     cdef const floating* xj
     cdef const floating* norms_p = &norms[0] if metric_code == _FEAT_COSINE else NULL
     cdef floating ni = norms_p[row] if metric_code == _FEAT_COSINE else <floating>0.0
-    cdef floating acc, diff, val
+    cdef double acc, diff, val
     cdef bint use_par = (num_threads > 1) and (stop_col * d >= 32768) and (stop_col >= num_threads * 4)
 
     for j in prange(stop_col, nogil=True, num_threads=num_threads, use_threads_if=use_par):
@@ -1187,22 +1270,22 @@ def feat_row_prefix(
                 if ni == <floating>0.0 or norms_p[j] == <floating>0.0:
                     op[j] = <floating>NAN
                 else:
-                    acc = <floating>0.0
+                    acc = 0.0
                     for c in range(d):
-                        acc = acc + xi[c] * xj[c]
-                    val = <floating>1.0 - acc
-                    if val < <floating>0.0:
-                        val = <floating>0.0
-                    op[j] = val
+                        acc = acc + (<double>xi[c]) * (<double>xj[c])
+                    val = 1.0 - acc
+                    if val < 0.0:
+                        val = 0.0
+                    op[j] = <floating>val
             else:
-                acc = <floating>0.0
+                acc = 0.0
                 for c in range(d):
-                    diff = xi[c] - xj[c]
+                    diff = (<double>xi[c]) - (<double>xj[c])
                     acc = acc + diff * diff
                 if metric_code == _FEAT_EUCLIDEAN:
-                    op[j] = <floating>sqrt(<double>acc)
+                    op[j] = <floating>sqrt(acc)
                 else:
-                    op[j] = acc
+                    op[j] = <floating>acc
 
 
 def feat_row_block(
@@ -1235,7 +1318,8 @@ def feat_row_block(
     cdef const floating* norms_p = &norms[0] if metric_code == _FEAT_COSINE else NULL
     cdef const floating* xi
     cdef const floating* xj
-    cdef floating ni, acc, diff, val
+    cdef floating ni
+    cdef double acc, diff, val
     cdef bint use_par
 
     n_strips = (stop_col + _STRIP_COLS - 1) // _STRIP_COLS
@@ -1262,22 +1346,22 @@ def feat_row_block(
                         if ni == <floating>0.0 or norms_p[j] == <floating>0.0:
                             out_row[j] = <floating>NAN
                         else:
-                            acc = <floating>0.0
+                            acc = 0.0
                             for c in range(d):
-                                acc = acc + xi[c] * xj[c]
-                            val = <floating>1.0 - acc
-                            if val < <floating>0.0:
-                                val = <floating>0.0
-                            out_row[j] = val
+                                acc = acc + (<double>xi[c]) * (<double>xj[c])
+                            val = 1.0 - acc
+                            if val < 0.0:
+                                val = 0.0
+                            out_row[j] = <floating>val
                     else:
-                        acc = <floating>0.0
+                        acc = 0.0
                         for c in range(d):
-                            diff = xi[c] - xj[c]
+                            diff = (<double>xi[c]) - (<double>xj[c])
                             acc = acc + diff * diff
                         if metric_code == _FEAT_EUCLIDEAN:
-                            out_row[j] = <floating>sqrt(<double>acc)
+                            out_row[j] = <floating>sqrt(acc)
                         else:
-                            out_row[j] = acc
+                            out_row[j] = <floating>acc
 
 
 def feat_cross_block(
@@ -1316,7 +1400,8 @@ def feat_cross_block(
     cdef const floating* cnorms_p = &col_norms[0] if metric_code == _FEAT_COSINE else NULL
     cdef const floating* xi
     cdef const floating* xj
-    cdef floating ni, acc, diff, val
+    cdef floating ni
+    cdef double acc, diff, val
     cdef bint use_par
 
     n_strips = (n_cols + _STRIP_COLS - 1) // _STRIP_COLS
@@ -1343,22 +1428,22 @@ def feat_cross_block(
                         if ni == <floating>0.0 or cnorms_p[j] == <floating>0.0:
                             out_row[j] = <floating>NAN
                         else:
-                            acc = <floating>0.0
+                            acc = 0.0
                             for c in range(d):
-                                acc = acc + xi[c] * xj[c]
-                            val = <floating>1.0 - acc
-                            if val < <floating>0.0:
-                                val = <floating>0.0
-                            out_row[j] = val
+                                acc = acc + (<double>xi[c]) * (<double>xj[c])
+                            val = 1.0 - acc
+                            if val < 0.0:
+                                val = 0.0
+                            out_row[j] = <floating>val
                     else:
-                        acc = <floating>0.0
+                        acc = 0.0
                         for c in range(d):
-                            diff = xi[c] - xj[c]
+                            diff = (<double>xi[c]) - (<double>xj[c])
                             acc = acc + diff * diff
                         if metric_code == _FEAT_EUCLIDEAN:
-                            out_row[j] = <floating>sqrt(<double>acc)
+                            out_row[j] = <floating>sqrt(acc)
                         else:
-                            out_row[j] = acc
+                            out_row[j] = <floating>acc
 
 
 def hash_rows_bytes(

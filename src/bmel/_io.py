@@ -110,31 +110,34 @@ def write_phylip_dm(
     precision: int = 8,
 ) -> str | None:
     """Write a distance matrix in PHYLIP format (lower-triangular or square)."""
+    if layout not in ("lower", "square"):
+        raise ValueError(
+            f"Unsupported PHYLIP layout {layout!r}; use 'lower' or 'square'."
+        )
     m = dm.shape[0]
     fmt = f"{{:.{precision}g}}"
-    lines = [f"{m}\n"]
-    for k in range(m):
-        if layout == "lower":
-            vals = dm[k, :k]
-        elif layout == "square":
-            vals = dm[k, :]
-        else:
-            raise ValueError(f"Unsupported PHYLIP layout {layout!r}; use 'lower' or 'square'.")
-        if vals.size > 0:
-            row_str = "\t".join(fmt.format(float(v)) for v in vals)
-            lines.append(f"{ids[k]}\t{row_str}\n")
-        else:
-            lines.append(f"{ids[k]}\n")
-    text = "".join(lines)
+
+    def _iter_lines():
+        yield f"{m}\n"
+        for k in range(m):
+            vals = dm[k, :k] if layout == "lower" else dm[k, :]
+            if vals.size > 0:
+                row_str = "\t".join(fmt.format(float(v)) for v in vals)
+                yield f"{ids[k]}\t{row_str}\n"
+            else:
+                yield f"{ids[k]}\n"
+
     if path is None:
-        return text
+        return "".join(_iter_lines())
     if str(path) == "-":
         import sys
 
-        sys.stdout.write(text)
+        for line in _iter_lines():
+            sys.stdout.write(line)
         return None
-    with open(path, "w", encoding="ascii") as fh:
-        fh.write(text)
+    with open(path, "w", encoding="utf-8") as fh:
+        for line in _iter_lines():
+            fh.write(line)
     return None
 
 
@@ -463,6 +466,7 @@ def _parse_newick_nodes(text: str) -> _NwkNode:
         if text[pos] == "'":
             pos += 1
             buf = []
+            closed = False
             while pos < n:
                 if text[pos] == "'":
                     if pos + 1 < n and text[pos + 1] == "'":
@@ -470,10 +474,13 @@ def _parse_newick_nodes(text: str) -> _NwkNode:
                         pos += 2
                     else:
                         pos += 1
+                        closed = True
                         break
                 else:
                     buf.append(text[pos])
                     pos += 1
+            if not closed:
+                raise ValueError("Unterminated quoted label in Newick string.")
             return "".join(buf), pos
         start = pos
         while pos < n and text[pos] not in "(),:;[] \t\r\n":
@@ -542,6 +549,9 @@ def _parse_newick_nodes(text: str) -> _NwkNode:
             if ln is not None:
                 curr.length = ln
 
+    if curr is not root:
+        raise ValueError("Unclosed '(' in Newick string.")
+
     # Unwrap single-child outer wrapper if present
     while len(root.children) == 1 and root.name is None:
         root = root.children[0]
@@ -550,33 +560,45 @@ def _parse_newick_nodes(text: str) -> _NwkNode:
 
 
 def _fill_sub_array(
-    obj: _NwkNode,
+    obj,
     taxmap: dict[str, int],
     tree: np.ndarray,
     lens: np.ndarray,
     pos: int,
+    *,
+    root_len_override: float | None = None,
 ) -> int:
-    """Iteratively fill flattened `tree` and `lens` for a strictly binary clade."""
+    """Iteratively fill flattened `tree` and `lens` for a strictly binary clade.
+
+    Works on any tree node object exposing `.name`, `.length`, `.parent`, and
+    `.children` (both `_NwkNode` and `skbio.TreeNode`) without mutating it.
+    """
     tree[pos, 2] = 0
     tree[pos, 3] = 0
-    lens[pos] = 0.0 if obj.length is None else obj.length
+    top_len = root_len_override if root_len_override is not None else obj.length
+    lens[pos] = 0.0 if top_len is None else float(top_len)
 
     if not obj.children:
         tree[pos, 0] = 0
+        if obj.name not in taxmap:
+            raise ValueError(f"Taxon {obj.name!r} in tree not found in distance matrix IDs.")
         tree[pos, 1] = taxmap[obj.name]
         return 1
 
-    # Iterative preorder assignment of indices
-    order_nodes: list[_NwkNode] = []
+    # Iterative preorder assignment of indices (stored in local dict, zero node mutation)
+    order_nodes: list = []
+    node_idx: dict[int, int] = {}
     stk = [obj]
     cur_pos = pos
     while stk:
         nd = stk.pop()
-        nd.idx = cur_pos
+        node_idx[id(nd)] = cur_pos
         order_nodes.append(nd)
-        lens[cur_pos] = 0.0 if nd.length is None else nd.length
-        if nd is not obj:
-            tree[cur_pos, 2] = nd.parent.idx
+        if nd is obj:
+            lens[cur_pos] = 0.0 if top_len is None else float(top_len)
+        else:
+            lens[cur_pos] = 0.0 if nd.length is None else float(nd.length)
+            tree[cur_pos, 2] = node_idx[id(nd.parent)]
         if not nd.children:
             tree[cur_pos, 0] = 0
             if nd.name not in taxmap:
@@ -593,13 +615,144 @@ def _fill_sub_array(
     # Fill children and sibling pointers
     for nd in order_nodes:
         if nd.children:
-            li = nd.children[0].idx
-            ri = nd.children[1].idx
-            ni = nd.idx
+            li = node_idx[id(nd.children[0])]
+            ri = node_idx[id(nd.children[1])]
+            ni = node_idx[id(nd)]
             tree[ni, 0] = tree[ri, 3] = li
             tree[ni, 1] = tree[li, 3] = ri
 
     return cur_pos - pos
+
+
+def _flatten_tree_root(
+    root,
+    ids: list[str] | tuple[str, ...] | None = None,
+) -> tuple[np.ndarray, tuple[str, ...], np.ndarray]:
+    """Flatten any strictly bifurcating rooted/unrooted tree node hierarchy.
+
+    Accepts any node object exposing `.name`, `.length`, `.parent`, and `.children`
+    (such as `_NwkNode` or `skbio.TreeNode`) without mutating it, returning
+    `(tree, out_ids, lens)` rooted at `out_ids[0]`.
+    """
+    # Collect all tips iteratively
+    tips: list = []
+    stk = [root]
+    while stk:
+        nd = stk.pop()
+        if not nd.children:
+            tips.append(nd)
+        else:
+            stk.extend(reversed(nd.children))
+
+    if len(tips) < 3:
+        raise ValueError(f"Tree must contain at least 3 taxa, found {len(tips)}.")
+
+    tip_map = {}
+    for t in tips:
+        if t.name is None:
+            raise ValueError("Tree contains an unnamed tip.")
+        if t.name in tip_map:
+            raise ValueError(f"Duplicate tip name {t.name!r} in tree.")
+        tip_map[t.name] = t
+
+    if ids is None:
+        out_ids = tuple(t.name for t in tips)
+    else:
+        out_ids = tuple(ids)
+        if len(out_ids) != len(tip_map) or set(out_ids) != set(tip_map):
+            raise ValueError(
+                "Taxon IDs in tree do not match the provided distance matrix IDs."
+            )
+
+    taxmap = {tid: i for i, tid in enumerate(out_ids)}
+    m = len(out_ids)
+    n = 2 * m - 3
+    if len(root.children) == 1:
+        raise ValueError("Tree is not strictly bifurcating.")
+
+    tree = np.empty((n, 4), dtype=np.intp)
+    lens = np.zeros(n, dtype=np.float64)
+
+    # Walk upward from tip `out_ids[0]` to `root`, rotating onto row 0
+    pos = 0
+    prev_pos = 0
+    sib_pos = 0
+
+    def _add_current():
+        tree[pos, 2] = prev_pos
+        tree[prev_pos, 1] = pos
+        tree[sib_pos, 3] = pos
+        tree[pos, 3] = sib_pos
+
+    curr = tip_map[out_ids[0]]
+    root_len = 0.0 if curr.length is None else float(curr.length)
+    while True:
+        prev = curr
+        curr = curr.parent
+        if curr is None:
+            raise ValueError("Tree is not strictly bifurcating.")
+        at_root = curr is root
+        siblings = [x for x in curr.children if x is not prev]
+        if not siblings:
+            raise ValueError("Tree is not strictly bifurcating.")
+        n_sibs = len(siblings)
+        if n_sibs == 1:
+            other = siblings[0]
+            if not at_root:
+                _add_current()
+                prev_pos = pos
+                lens[pos] = 0.0 if prev.length is None else float(prev.length)
+                pos += 1
+
+                sz = _fill_sub_array(other, taxmap, tree, lens, pos)
+                tree[pos - 1, 0] = pos
+                tree[pos, 2] = pos - 1
+                sib_pos = pos
+                pos += sz
+            else:
+                # Root of a rooted binary tree: merge its two incident branch lengths
+                other_len = (0.0 if other.length is None else float(other.length)) + (
+                    0.0 if prev.length is None else float(prev.length)
+                )
+                _fill_sub_array(
+                    other, taxmap, tree, lens, pos, root_len_override=other_len
+                )
+                if pos:
+                    tree[pos, 2] = prev_pos
+                    tree[prev_pos, 1] = pos
+                    tree[sib_pos, 3] = pos
+                    tree[pos, 3] = sib_pos
+                break
+        elif n_sibs == 2:
+            if at_root:
+                _add_current()
+                curr_pos = pos
+                lens[curr_pos] = root_len if curr_pos == 0 else (
+                    0.0 if prev.length is None else float(prev.length)
+                )
+                pos += 1
+
+                left, right = siblings
+                sz = _fill_sub_array(left, taxmap, tree, lens, pos)
+                tree[pos, 2] = curr_pos
+                left_pos = pos
+                tree[curr_pos, 0] = pos
+                pos += sz
+
+                _fill_sub_array(right, taxmap, tree, lens, pos)
+                tree[pos, 2] = curr_pos
+                tree[curr_pos, 1] = pos
+                tree[left_pos, 3] = pos
+                tree[pos, 3] = left_pos
+                break
+            else:
+                raise ValueError("Tree is not strictly bifurcating.")
+        else:
+            raise ValueError("Tree is not strictly bifurcating.")
+
+    tree[0, 2] = 0
+    tree[0, 3] = 0
+    return tree, out_ids, lens
 
 
 def read_newick(
@@ -638,127 +791,4 @@ def read_newick(
         text = str(source)
 
     root = _parse_newick_nodes(text)
-
-    # Collect all tips iteratively
-    tips: list[_NwkNode] = []
-    stk = [root]
-    while stk:
-        nd = stk.pop()
-        if not nd.children:
-            tips.append(nd)
-        else:
-            stk.extend(reversed(nd.children))
-
-    if len(tips) < 3:
-        raise ValueError(f"Tree must contain at least 3 taxa, found {len(tips)}.")
-
-    tip_map = {}
-    for t in tips:
-        if t.name is None:
-            raise ValueError("Tree contains an unnamed tip.")
-        if t.name in tip_map:
-            raise ValueError(f"Duplicate tip name {t.name!r} in Newick tree.")
-        tip_map[t.name] = t
-
-    if ids is None:
-        out_ids = tuple(t.name for t in tips)
-    else:
-        out_ids = tuple(ids)
-        if len(out_ids) != len(tip_map) or set(out_ids) != set(tip_map):
-            raise ValueError(
-                "Taxon IDs in tree do not match the provided distance matrix IDs."
-            )
-
-    taxmap = {tid: i for i, tid in enumerate(out_ids)}
-    m = len(out_ids)
-    n = 2 * m - 3
-    if len(root.children) == 1:
-        raise ValueError("Tree is not strictly bifurcating.")
-
-    tree = np.empty((n, 4), dtype=np.intp)
-    lens = np.zeros(n, dtype=np.float64)
-
-    # Walk upward from tip `out_ids[0]` to `root`, rotating onto row 0
-    # (exact mirror of `_root_from_treenode` in `skbio.tree._me`)
-    pos = 0
-    prev_pos = 0
-    sib_pos = 0
-
-    def _add_current():
-        tree[pos, 2] = prev_pos
-        tree[prev_pos, 1] = pos
-        tree[sib_pos, 3] = pos
-        tree[pos, 3] = sib_pos
-
-    curr = tip_map[out_ids[0]]
-    # Store taxon 0's own pendant length for row 0
-    root_len = 0.0 if curr.length is None else curr.length
-    parent = None
-    while True:
-        prev = curr
-        curr = curr.parent
-        if curr is None:
-            raise ValueError("Tree is not strictly bifurcating.")
-        parent = curr.parent
-        siblings = [x for x in curr.children if x is not prev]
-        if not siblings:
-            raise ValueError("Tree is not strictly bifurcating.")
-        n_sibs = len(siblings)
-        if n_sibs == 1:
-            other = siblings[0]
-            if parent is not None:
-                _add_current()
-                prev_pos = pos
-                lens[pos] = 0.0 if prev.length is None else prev.length
-                pos += 1
-
-                sz = _fill_sub_array(other, taxmap, tree, lens, pos)
-                tree[pos - 1, 0] = pos
-                tree[pos, 2] = pos - 1
-                sib_pos = pos
-                pos += sz
-            else:
-                # Root of a rooted binary tree: merge its two incident branch lengths
-                other_len = (0.0 if other.length is None else other.length) + (
-                    0.0 if prev.length is None else prev.length
-                )
-                saved = other.length
-                other.length = other_len
-                _fill_sub_array(other, taxmap, tree, lens, pos)
-                other.length = saved
-                if pos:
-                    tree[pos, 2] = prev_pos
-                    tree[prev_pos, 1] = pos
-                    tree[sib_pos, 3] = pos
-                    tree[pos, 3] = sib_pos
-                break
-        elif n_sibs == 2:
-            if parent is None:
-                _add_current()
-                curr_pos = pos
-                lens[curr_pos] = root_len if curr_pos == 0 else (
-                    0.0 if prev.length is None else prev.length
-                )
-                pos += 1
-
-                left, right = siblings
-                sz = _fill_sub_array(left, taxmap, tree, lens, pos)
-                tree[pos, 2] = curr_pos
-                left_pos = pos
-                tree[curr_pos, 0] = pos
-                pos += sz
-
-                _fill_sub_array(right, taxmap, tree, lens, pos)
-                tree[pos, 2] = curr_pos
-                tree[curr_pos, 1] = pos
-                tree[left_pos, 3] = pos
-                tree[pos, 3] = left_pos
-                break
-            else:
-                raise ValueError("Tree is not strictly bifurcating.")
-        else:
-            raise ValueError("Tree is not strictly bifurcating.")
-
-    tree[0, 2] = 0
-    tree[0, 3] = 0
-    return tree, out_ids, lens
+    return _flatten_tree_root(root, ids=ids)

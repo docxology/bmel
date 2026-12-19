@@ -36,7 +36,7 @@ from ._c_bnni import (
     preorder_tree,
     swap_branches_bnni,
 )
-from ._lazy_dm import LazyDistanceMatrix
+from ._lazy_dm import LazyDistanceMatrix, _as_c_symmetric
 
 
 def _parse_tol(tol: float) -> float:
@@ -92,6 +92,8 @@ def _bnni_dfree(
     stats : dict (only if `return_stats=True`)
     """
     tol = _parse_tol(tol)
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
 
     is_lazy = isinstance(dm, LazyDistanceMatrix)
     if is_lazy and dm.is_dense:
@@ -102,12 +104,19 @@ def _bnni_dfree(
         dtype = dm.dtype
         m = len(dm)
     else:
-        dm = np.ascontiguousarray(dm)
+        dm = np.asarray(dm)
+        if dm.ndim != 2 or dm.shape[0] != dm.shape[1]:
+            raise ValueError(
+                f"Distance matrix must be square 2D, got shape {dm.shape}."
+            )
+        dm = _as_c_symmetric(dm)
         dtype = dm.dtype
-        if dtype not in (np.float32, np.float64):
-            dm = dm.astype(np.float64, copy=False)
-            dtype = dm.dtype
         m = dm.shape[0]
+        if m > 0 and not np.all(np.isfinite(dm.diagonal())):
+            raise ValueError("Non-finite distance encountered on distance matrix diagonal.")
+
+    if m < 3:
+        raise ValueError(f"BNNI requires at least 3 taxa, got {m}.")
 
     n = tree.shape[0]
     if n != 2 * m - 3:
@@ -117,7 +126,7 @@ def _bnni_dfree(
         lens = np.empty(n, dtype=dtype)
 
     max_t = get_num_threads()
-    avail_threads = max_t if threads is None else max(1, min(int(threads), max_t))
+    avail_threads = max_t if threads is None else min(int(threads), max_t)
     if avail_threads <= 1 or not parallel:
         use_par = False
         num_threads = 1
@@ -140,8 +149,8 @@ def _bnni_dfree(
     deeps = np.empty(n, dtype=np.intp)
     calc_sizes_deeps(tree, order, sizes, deeps)
 
-    ad2 = np.empty((2, n), dtype=dtype)
-    ad3 = np.empty((4, n), dtype=dtype)
+    ad2 = np.empty((2, n), dtype=np.float64)
+    ad3 = np.empty((4, n), dtype=np.float64)
 
     # Thread-local scratch for O(T * n) exact initialization of (ad2, ad3)
     n_thr = num_threads if use_par else 1
@@ -209,9 +218,9 @@ def _bnni_dfree(
 
     _init_ad23()
     init_L = best_L = bal_lengths_d2_f64(lens, ad2, tree)
-    if math.isnan(init_L):
+    if not math.isfinite(init_L) or not np.all(np.isfinite(lens)):
         raise ValueError(
-            "NaN distance encountered in BNNI input distance matrix. "
+            "Non-finite (NaN or Inf) distance encountered in BNNI input distance matrix. "
             "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
             "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
         )
@@ -342,8 +351,6 @@ def _bnni_dfree(
         if float(gains[branch]) <= tol4:
             break
 
-        n_rounds += 1
-
         if not batch:
             target = int(nodes[branch])
             side = int(sides[branch])
@@ -356,6 +363,7 @@ def _bnni_dfree(
                 break
             best_L = new_L
             n_swaps += 1
+            n_rounds += 1
         else:
             # Select maximal greedy batch of vertex-disjoint improving swaps
             cand_idx = np.flatnonzero(gains > tol4)
@@ -371,6 +379,7 @@ def _bnni_dfree(
                     break
                 best_L = new_L
                 n_swaps += 1
+                n_rounds += 1
                 continue
 
             # Sort candidates by descending gain
@@ -408,6 +417,7 @@ def _bnni_dfree(
                     break
                 best_L = new_L
                 n_swaps += 1
+                n_rounds += 1
                 continue
 
             # Save snapshot before applying simultaneous batch
@@ -473,9 +483,11 @@ def _bnni_dfree(
                     break
                 best_L = new_L
                 n_swaps += 1
+                n_rounds += 1
             else:
                 best_L = new_L
                 n_swaps += len(chosen)
+                n_rounds += 1
 
     if return_stats:
         return tree, lens, {

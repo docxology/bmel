@@ -1,13 +1,48 @@
 import os
+import subprocess
+import sys
+import tempfile
 import numpy as np
 from setuptools import Extension, find_packages, setup
 from Cython.Build import cythonize
 
-extra_compile_args = ["-O3", "-fopenmp"]
-extra_link_args = ["-fopenmp"]
 
-if os.environ.get("BMEL_NATIVE", "0") == "1":
-    extra_compile_args.append("-march=native")
+def _detect_openmp_flags():
+    """Probe compiler OpenMP support across Linux GCC, macOS Clang, and MSVC."""
+    if os.environ.get("BMEL_NO_OPENMP", "0") == "1":
+        return [], []
+
+    if sys.platform == "win32":
+        return ["/O2", "/openmp"], []
+
+    # Probe `-fopenmp` with the configured C compiler (handles macOS Apple Clang cleanly)
+    cc = os.environ.get("CC", "cc")
+    compile_flags = ["-O3"]
+    link_flags = []
+    if os.environ.get("BMEL_NATIVE", "0") == "1":
+        compile_flags.append("-march=native")
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "omp_test.c")
+            out = os.path.join(tmpdir, "omp_test")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write("#include <omp.h>\nint main(void) { return omp_get_max_threads() < 0; }\n")
+            res = subprocess.run(
+                [cc, "-fopenmp", src, "-o", out],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode == 0:
+                compile_flags.append("-fopenmp")
+                link_flags.append("-fopenmp")
+    except OSError:
+        pass
+    return compile_flags, link_flags
+
+
+extra_compile_args, extra_link_args = _detect_openmp_flags()
 
 extensions = [
     Extension(

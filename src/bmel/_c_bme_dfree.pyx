@@ -21,6 +21,7 @@ v0.2 + Phase 1 (`LazyDistanceMatrix` support + native `float32` hygiene):
 
 from cython cimport floating
 from cython.parallel cimport prange
+from libc.math cimport isfinite
 from libc.string cimport memmove, memset
 
 
@@ -1586,30 +1587,36 @@ def bal_lengths_d2(
     floating[:, ::1] ad2,
     Py_ssize_t[:, ::1] tree,
 ):
-    """Compute exact balanced branch lengths in O(n) using ONLY `ad2` (zero `adm` needed!)."""
+    """Compute exact balanced branch lengths in O(n) using float64 intermediates."""
     cdef Py_ssize_t n = tree.shape[0]
     cdef Py_ssize_t node, left, sib
     cdef floating* ad2l = &ad2[0, 0]
     cdef floating* ad2u = &ad2[1, 0]
+    cdef double val
 
     with nogil:
         for node in range(1, n):
             left = tree[node, 0]
             sib = tree[node, 3]
             if left == 0:
-                lens[node] = <floating>0.5 * (ad2l[node] + ad2u[node] - ad2u[sib])
+                val = 0.5 * (<double>ad2l[node] + <double>ad2u[node] - <double>ad2u[sib])
             else:
-                lens[node] = <floating>0.5 * (
-                    ad2u[node] + ad2l[node] - ad2u[sib] - ad2l[left]
+                val = 0.5 * (
+                    <double>ad2u[node]
+                    + <double>ad2l[node]
+                    - <double>ad2u[sib]
+                    - <double>ad2l[left]
                 )
+            lens[node] = <floating>val
         left = tree[0, 0]
-        lens[0] = <floating>0.5 * (ad2u[left] + ad2u[tree[0, 1]] - ad2l[left])
+        val = 0.5 * (<double>ad2u[left] + <double>ad2u[tree[0, 1]] - <double>ad2l[left])
+        lens[0] = <floating>val
 
 
 def bal_place_batch(
     const floating[:, ::1] dm_q_tile,
     Py_ssize_t n_q,
-    const floating[:, ::1] ad2,
+    const double[:, ::1] ad2,
     const Py_ssize_t[:, ::1] tree,
     const Py_ssize_t[::1] order,
     double[:, ::1] thr_adkl,
@@ -1635,7 +1642,7 @@ def bal_place_batch(
       - `out_d_low[q]`: exact `delta(q, tag^L)`
       - `out_d_up[q]`: exact `delta(q, tag^U)`
 
-    Returns `True` if any NaN distance was encountered in the batch, else `False`.
+    Returns `True` if any non-finite (NaN or Inf) distance was encountered in the batch.
     """
     cdef Py_ssize_t n = tree.shape[0]
     cdef Py_ssize_t stride_q = dm_q_tile.shape[1]
@@ -1645,8 +1652,8 @@ def bal_place_batch(
 
     cdef const floating* tile_0 = &dm_q_tile[0, 0]
     cdef const floating* dm_k
-    cdef const floating* ad2l = &ad2[0, 0]
-    cdef const floating* ad2u = &ad2[1, 0]
+    cdef const double* ad2l = &ad2[0, 0]
+    cdef const double* ad2u = &ad2[1, 0]
     cdef const Py_ssize_t* tree_p = &tree[0, 0]
     cdef const Py_ssize_t* order_p = &order[0]
     cdef double* adkl_0 = &thr_adkl[0, 0]
@@ -1663,7 +1670,7 @@ def bal_place_batch(
     cdef double* oup_p = &out_d_up[0]
     cdef bint use_par = parallel and (num_threads > 1) and (n_q >= 2)
 
-    d_0_low = 0.5 * (<double>ad2u[tree_p[0]] + <double>ad2u[tree_p[1]])
+    d_0_low = 0.5 * (ad2u[tree_p[0]] + ad2u[tree_p[1]])
 
     for q in prange(
         n_q,
@@ -1701,14 +1708,14 @@ def bal_place_batch(
             sib = tree_p[base + 3]
             adku[node] = 0.5 * (adku[parent] + adkl[sib])
             length = lens_p[parent] + (
-                <double>ad2u[sib] + adkl[node] - <double>ad2l[node] - adku[parent]
+                ad2u[sib] + adkl[node] - ad2l[node] - adku[parent]
             )
             lens_p[node] = length
             if length < min_len:
                 min_len = length
                 tag = node
 
-        if adkl[0] != adkl[0] or adku[0] != adku[0]:
+        if not isfinite(adkl[0]) or not isfinite(adku[0]):
             nan_count += 1
 
         dl0 = 0.5 * (adkl[0] + adku[0] - d_0_low)
@@ -1725,12 +1732,12 @@ def bal_place_batch(
             op_p[q] = 0.5 * (d_low + d_up - d_uv)
             od_p[q] = 0.5 * (d_up + d_uv - d_low)
         else:
-            d_uv = 0.5 * (<double>ad2u[tag] + <double>ad2l[tag])
+            d_uv = 0.5 * (ad2u[tag] + ad2l[tag])
             op_p[q] = 0.5 * (d_low + d_up - d_uv)
             left = tree_p[tag << 2]
             if left == 0:
                 od_p[q] = 0.5 * (d_low + d_uv - d_up)
             else:
-                od_p[q] = 0.5 * (d_low + d_uv - d_up - <double>ad2l[left])
+                od_p[q] = 0.5 * (d_low + d_uv - d_up - ad2l[left])
 
     return nan_count > 0

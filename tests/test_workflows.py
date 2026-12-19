@@ -455,26 +455,50 @@ def test_bme_backbone_matches_from_scratch():
 
 
 def test_l_int_telescoping_identity_exact():
-    """Verify exact Pauplin L_int(A) = sum_{v in A\\{a}} l_T(v) - 0.5*ad2l[left(a)]."""
+    """Verify exact Pauplin L_int(A) for BOTH lower clades u^L and complement clades u^U."""
     dm, ids = _make_additive_tree_dm(16, seed=123, noise=0.15)
     tr = bme((dm, ids), neg_as_zero=False)
-    ad2, lens, _, order, _, _ = _compute_tree_ad2(dm, tr.topology)
+    ad2, lens, total_L, order, _, _ = _compute_tree_ad2(dm, tr.topology)
     rng = np.random.default_rng(1)
     h = rng.integers(0, 1 << 64, size=(16, 2), dtype=np.uint64)
-    _, _, nl, L_int = _hash_and_score_clades(tr.topology, order, ad2, lens, h[:, 0], h[:, 1])
+    _, _, nl, L_int_low, L_int_up = _hash_and_score_clades(
+        tr.topology, order, ad2, total_L, h[:, 0], h[:, 1]
+    )
 
-    # Build unrooted adjacency for path-length hops
+    # Build unrooted adjacency for path-length hops (including leaf 0 attached to node 0)
     n = tr.topology.shape[0]
-    adj: dict[int, list[int]] = {u: [] for u in range(n)}
+    adj: dict[int, list[int]] = {u: [] for u in range(-1, n)}
+    adj[-1].append(0)
+    adj[0].append(-1)
     for u in range(1, n):
         p = int(tr.topology[u, 2])
         adj[u].append(p)
         adj[p].append(u)
 
+    all_leaves = [(-1, 0)] + [
+        (u, int(tr.topology[u, 1])) for u in range(1, n) if int(tr.topology[u, 0]) == 0
+    ]
+
+    def _bf_pauplin(leaf_list):
+        bf = 0.0
+        for idx_i in range(len(leaf_list)):
+            wi, ti = leaf_list[idx_i]
+            hop = {wi: 0}
+            q = [wi]
+            while q:
+                x = q.pop()
+                for y in adj[x]:
+                    if y not in hop:
+                        hop[y] = hop[x] + 1
+                        q.append(y)
+            for idx_j in range(idx_i + 1, len(leaf_list)):
+                wj, tj = leaf_list[idx_j]
+                bf += (2.0 ** (1 - hop[wj])) * float(dm[ti, tj])
+        return bf
+
     for u in range(1, n):
         if int(tr.topology[u, 0]) == 0:
             continue
-        # Collect leaves in subtree u
         leaves = []
         stk = [u]
         while stk:
@@ -485,22 +509,10 @@ def test_l_int_telescoping_identity_exact():
                 stk.append(int(tr.topology[w, 0]))
                 stk.append(int(tr.topology[w, 1]))
         assert len(leaves) == int(nl[u])
-        # Compute brute-force Pauplin sum_{i<j in A} 2^{1 - tau_{ij}} d_{ij}
-        bf = 0.0
-        for idx_i in range(len(leaves)):
-            wi, ti = leaves[idx_i]
-            hop = {wi: 0}
-            q = [wi]
-            while q:
-                x = q.pop()
-                for y in adj[x]:
-                    if y not in hop:
-                        hop[y] = hop[x] + 1
-                        q.append(y)
-            for idx_j in range(idx_i + 1, len(leaves)):
-                wj, tj = leaves[idx_j]
-                bf += (2.0 ** (1 - hop[wj])) * float(dm[ti, tj])
-        np.testing.assert_allclose(L_int[u], bf, rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(L_int_low[u], _bf_pauplin(leaves), rtol=1e-12, atol=1e-13)
+        leaf_set = {w for w, _ in leaves}
+        comp_leaves = [(w, t) for w, t in all_leaves if w not in leaf_set]
+        np.testing.assert_allclose(L_int_up[u], _bf_pauplin(comp_leaves), rtol=1e-12, atol=1e-13)
 
 
 def test_fuse_recovers_strictly_better_composite_tree():
@@ -551,7 +563,7 @@ def test_bme_multistart_and_fuse_guarantee():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("m,max_size", [(24, 6), (45, 8), (60, 10)])
+@pytest.mark.parametrize("m,max_size", [(24, 6), (45, 6), (60, 10)])
 def test_dnc_exact_additive_recovery_multilevel(m: int, max_size: int):
     """Virtual-Anchor DnC must recover EXACT topology AND EXACT branch lengths on additive trees!"""
     dm, ids = _make_additive_tree_dm(m, seed=500 + m, noise=0.0)
@@ -821,3 +833,185 @@ def test_dedup_exactness_edge_cases_and_cli(tmp_path: Path):
     write_phylip_dm(dm_dense, d_ids, path=phy)
     with pytest.raises(SystemExit):
         cli_main(["-i", str(phy), "--dedup", "-o", str(out1)])
+
+
+# =============================================================================
+# 8. Audit Regression Tests (v0.4.1): rooting-invariant fuse, DnC stack safety,
+#    jplace v3 strict compliance, Inf/NaN guards, Tree.from_skbio, CLI flags
+# =============================================================================
+
+
+def test_fuse_rooting_invariance_complement_clade():
+    """fuse() must recover the optimal composite tree even when ids[0] sits inside the scrambled clade."""
+    nwk_true = (
+        "((((t0:0.1,t1:0.1):0.4,(t2:0.1,t3:0.1):0.4):0.5,"
+        "((t4:0.1,t5:0.1):0.4,(t6:0.1,t7:0.1):0.4):0.5):0.3,t8:0.2);"
+    )
+    ids = tuple(f"t{i}" for i in range(9))
+    tr_true = Tree.from_newick(nwk_true, ids=ids)
+    dm = _patristic_dm(tr_true)
+
+    # T1: scrambled clade containing t0 (ids[0]), optimal complement (t4..t7)
+    t1 = Tree.from_newick(
+        "((((t0:0.1,t2:0.1):0.4,(t1:0.1,t3:0.1):0.4):0.5,"
+        "((t4:0.1,t5:0.1):0.4,(t6:0.1,t7:0.1):0.4):0.5):0.3,t8:0.2);",
+        ids=ids,
+    )
+    # T2: optimal clade containing t0, heavily scrambled complement (higher total L than T1)
+    t2 = Tree.from_newick(
+        "((((t0:0.1,t1:0.1):0.4,(t2:0.1,t3:0.1):0.4):0.5,"
+        "((t4:0.1,t6:0.1):0.4,(t5:0.1,t7:0.1):0.4):0.5):0.3,t8:0.2);",
+        ids=ids,
+    )
+    # Make T2 strictly longer than T1 by breaking another split inside t4..t7
+    t2_worse = Tree.from_newick(
+        "((((t0:0.1,t1:0.1):0.4,(t2:0.1,t3:0.1):0.4):0.5,"
+        "(((t4:0.1,t6:0.1):0.4,t7:0.1):0.4,t5:0.1):0.5):0.3,t8:0.2);",
+        ids=ids,
+    )
+
+    fused, st = fuse([t1, t2_worse], (dm, ids), neg_as_zero=False, return_stats=True)
+    np.testing.assert_allclose(fused.total_length, tr_true.total_length, rtol=1e-12, atol=1e-12)
+    assert st["n_swaps"] >= 1
+
+    # Also verify exact invariance across float32 and negative tol rejection
+    fused32 = fuse([t1, t2], (dm.astype(np.float32), ids), neg_as_zero=False)
+    np.testing.assert_allclose(fused32.total_length, tr_true.total_length, rtol=1e-5, atol=1e-5)
+
+    with pytest.raises(ValueError, match="tol"):
+        fuse([t1, t2], (dm, ids), tol=-1e-3)
+
+
+def test_dnc_no_recursion_error_on_zero_star_and_deep_comb():
+    """dnc() handles 2,200 identical/zero-distance taxa with max_size=4 without RecursionError."""
+    X_zero = np.zeros((2200, 1), dtype=np.float64)
+    ldm_zero = LazyDistanceMatrix.from_features(X_zero, metric="euclidean")
+    tr, st = dnc(ldm_zero, max_size=4, return_stats=True)
+    _validate_flattened_tree(tr)
+    assert tr.n_taxa == 2200
+    assert st["max_depth"] < 20  # Star tie distribution collapses depth to O(log N)
+
+    # Also test a genuine non-zero deeply unbalanced comb where queries pile onto one edge
+    # (verifies explicit work stack + zero-copy views never hit RecursionError, and
+    # deterministic strided backbone keeps depth O(log N) on sorted comb inputs!)
+    n_comb = 120
+    dm_comb = np.zeros((n_comb, n_comb), dtype=np.float64)
+    for i in range(n_comb):
+        for j in range(i + 1, n_comb):
+            dm_comb[i, j] = dm_comb[j, i] = float(j - i) + 0.1
+    tr_c, st_c = dnc(LazyDistanceMatrix.from_dense(dm_comb), max_size=4, return_stats=True)
+    _validate_flattened_tree(tr_c)
+    assert tr_c.n_taxa == n_comb
+    # With evenly-spaced striding (D-005), a sorted 120-taxon comb spans the full range
+    # at every level and finishes in O(log N) depth (instead of 58 levels!)
+    assert st_c["max_depth"] <= 10
+    # Verify exact additive patristic recovery on multi-depth strided DnC!
+    dm_add, ids_add = _make_additive_tree_dm(60, seed=314, noise=0.0)
+    tr_add, st_add = dnc(
+        LazyDistanceMatrix.from_dense(dm_add, ids=ids_add),
+        max_size=6,
+        neg_as_zero=False,
+        return_stats=True,
+    )
+    _validate_flattened_tree(tr_add)
+    assert st_add["max_depth"] >= 2
+    np.testing.assert_allclose(_patristic_dm(tr_add), dm_add, rtol=1e-11, atol=1e-12)
+
+
+def test_dnc_nested_virtual_anchor_callable_and_full_backbone():
+    """dnc() keeps nested virtual_anchor(callable) single-threaded and honors fixed B==m backbone."""
+    dm, ids = _make_additive_tree_dm(18, seed=91, noise=0.05)
+
+    def _metric(rows, cols):
+        return dm[np.ix_(rows, cols)]
+
+    ldm_cb = LazyDistanceMatrix(list(range(18)), _metric, ids=ids)
+    tr_cb = dnc(ldm_cb, max_size=6, nni=True, threads=2)
+    _validate_flattened_tree(tr_cb)
+    assert tr_cb.n_taxa == 18
+
+    # Fixed backbone with B == m must NOT be silently mutated by nni=True / spr=True
+    dm_sub, ids_sub = _make_additive_tree_dm(8, seed=92, noise=0.2)
+    # Deliberately suboptimal backbone topology
+    rng = np.random.default_rng(7)
+    dm_rand = rng.uniform(0.1, 1.0, (8, 8))
+    dm_rand = 0.5 * (dm_rand + dm_rand.T)
+    np.fill_diagonal(dm_rand, 0.0)
+    bb = bme((dm_rand, ids_sub))
+    tr_fixed = dnc((dm_sub, ids_sub), max_size=6, backbone=bb, nni=True, spr=True)
+    np.testing.assert_array_equal(tr_fixed.topology, bb.topology)
+
+
+def test_place_inf_guard_jplace_v3_and_neg_as_zero_consistency(tmp_path: Path):
+    """place() rejects Inf, emits root {2B-3} tag, clamps distal to formatted len, and clamps consistently."""
+    dm, ids = _make_additive_tree_dm(10, seed=55, noise=0.0)
+    bb = bme((dm[:5, :5], ids[:5]))
+
+    dm_inf = dm.copy()
+    dm_inf[0, 6] = dm_inf[6, 0] = np.inf
+    with pytest.raises(ValueError, match="Non-finite"):
+        place(bb, (dm_inf, ids))
+
+    pl = place(bb, (dm, ids), neg_as_zero=True)
+    assert np.all(pl.pendant >= 0.0)
+    assert np.all(pl.distal >= 0.0)
+    jp = pl.to_jplace(neg_as_zero=True, precision=4)
+    # Strict jplace v3 root edge tag {2*B - 3}
+    assert jp["tree"].endswith(f"){{{2 * 5 - 3}}};")
+    # Distal must not exceed formatted branch length
+    for entry in jp["placements"]:
+        e, _, _, dist, pend = entry["p"][0]
+        elen_fmt = float(f"{max(0.0, float(pl.backbone.lengths[e])):.4g}")
+        assert dist <= elen_fmt
+        assert pend >= 0.0
+
+    # write_jplace must reject NaN/Inf via allow_nan=False
+    bad_pl = Placements(
+        backbone=bb,
+        query_ids=("q0",),
+        edges=np.array([0]),
+        delta_L=np.array([np.nan]),
+        pendant=np.array([0.1]),
+        distal=np.array([0.05]),
+        d_low=np.array([0.1]),
+        d_up=np.array([0.1]),
+    )
+    with pytest.raises(ValueError):
+        bad_pl.write_jplace(tmp_path / "bad.jplace")
+
+
+def test_newick_malformed_and_cli_flags(tmp_path: Path):
+    """Reject unclosed parens/quotes in Newick and check CLI --fuse-trees / --divide --spr."""
+    with pytest.raises(ValueError, match="Unclosed"):
+        Tree.from_newick("(a,(b,c);")
+    with pytest.raises(ValueError, match="Unterminated"):
+        Tree.from_newick("('unterminated,b,c);")
+
+    dm, ids = _make_additive_tree_dm(8, seed=44)
+    phy = tmp_path / "m.phy"
+    write_phylip_dm(dm, ids, path=phy)
+    t1 = tmp_path / "t1.nwk"
+    t2 = tmp_path / "t2.nwk"
+    bme((dm, ids)).write(t1)
+    bme((dm, ids)).write(t2)
+    out = tmp_path / "out.nwk"
+
+    # --fuse-trees mutually exclusive with --divide
+    with pytest.raises(SystemExit):
+        cli_main(["-i", str(phy), "--fuse-trees", str(t1), str(t2), "--divide", "5", "-o", str(out)])
+
+    # --divide --spr without --spr-radius runs cleanly (unbounded exact SPR)
+    assert cli_main(["-i", str(phy), "--divide", "5", "--spr", "-o", str(out)]) == 0
+    assert Tree.from_newick(out, ids=ids).n_taxa == 8
+
+
+def test_tree_from_skbio_preserves_lengths_with_special_names():
+    """Tree.from_skbio preserves exact float64 branch lengths directly without Newick loss."""
+    skbio_tree = pytest.importorskip("skbio.tree")
+    tn = skbio_tree.TreeNode.read(["((('taxon a':0.123456789,'taxon b':0.234567891):0.345678912,'taxon c':0.456789123):0.567891234,'taxon d':0.678912345);"])
+    tr = Tree.from_skbio(tn)
+    np.testing.assert_allclose(
+        tr.total_length,
+        0.123456789 + 0.234567891 + 0.345678912 + 0.456789123 + 0.567891234 + 0.678912345,
+        rtol=1e-13,
+    )

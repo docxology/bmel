@@ -88,7 +88,7 @@ def _write_jplace_newick(
     _emit_subtree(int(tree[0, 1]))
     out.append(",")
     out.append(_format_newick_label(ids[0]) + _edge_suffix(0))
-    out.append(");")
+    out.append(f"){{{int(tree.shape[0])}}};")
     return "".join(out)
 
 
@@ -129,9 +129,11 @@ def _place_queries_on_backbone(
         dm_source = dm_source._state["data"]
         is_lazy = False
 
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
     dtype = dm_source.dtype
     max_t = get_num_threads()
-    avail_threads = max_t if threads is None else max(1, min(int(threads), max_t))
+    avail_threads = max_t if threads is None else min(int(threads), max_t)
     if avail_threads <= 1 or not parallel:
         use_par = False
         num_threads = 1
@@ -195,7 +197,7 @@ def _place_queries_on_backbone(
         )
         if has_nan:
             raise ValueError(
-                "NaN distance encountered during phylogenetic placement. "
+                "Non-finite (NaN or Inf) distance encountered during phylogenetic placement. "
                 "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
                 "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
             )
@@ -245,12 +247,30 @@ class Placements:
     ):
         self.backbone = backbone
         self.query_ids = tuple(str(x) for x in query_ids)
+        q = len(self.query_ids)
         self.edges = np.ascontiguousarray(edges, dtype=np.intp)
         self.delta_L = np.ascontiguousarray(delta_L, dtype=np.float64)
         self.pendant = np.ascontiguousarray(pendant, dtype=np.float64)
         self.distal = np.ascontiguousarray(distal, dtype=np.float64)
         self.d_low = np.ascontiguousarray(d_low, dtype=np.float64)
         self.d_up = np.ascontiguousarray(d_up, dtype=np.float64)
+        for name, arr in (
+            ("edges", self.edges),
+            ("delta_L", self.delta_L),
+            ("pendant", self.pendant),
+            ("distal", self.distal),
+            ("d_low", self.d_low),
+            ("d_up", self.d_up),
+        ):
+            if arr.ndim != 1 or arr.shape[0] != q:
+                raise ValueError(
+                    f"`{name}` must be 1D of length {q}, got shape {arr.shape}."
+                )
+        n_edges = int(backbone.topology.shape[0])
+        if q > 0 and (int(self.edges.min()) < 0 or int(self.edges.max()) >= n_edges):
+            raise IndexError(
+                f"`edges` contains index out of range [0, {n_edges})."
+            )
 
     def __len__(self) -> int:
         return len(self.query_ids)
@@ -287,6 +307,7 @@ class Placements:
         tree_str = _write_jplace_newick(
             bb.topology, bb.ids, bb.lengths, neg_as_zero=neg_as_zero, precision=precision
         )
+        fmt_len = f"{{:.{precision}g}}"
         placements_list = []
         for i, qid in enumerate(self.query_ids):
             e = int(self.edges[i])
@@ -295,8 +316,9 @@ class Placements:
             dist = float(self.distal[i])
             if neg_as_zero:
                 elen = max(0.0, float(bb.lengths[e]))
+                elen_fmt = float(fmt_len.format(elen))
                 pend = max(pend, 0.0)
-                dist = min(max(dist, 0.0), elen)
+                dist = min(max(dist, 0.0), elen_fmt)
             placements_list.append(
                 {
                     "p": [[e, -dl, 1.0, dist, pend]],
@@ -337,6 +359,7 @@ class Placements:
         text = json.dumps(
             self.to_jplace(neg_as_zero=neg_as_zero, precision=precision),
             indent=2,
+            allow_nan=False,
         ) + "\n"
         if str(path) == "-":
             sys.stdout.write(text)
@@ -592,6 +615,8 @@ def place(
     B = len(bb_ids)
     if B < 3:
         raise ValueError("Backbone tree must contain at least 3 taxa.")
+    if len(set(bb_ids)) != B:
+        raise ValueError("Backbone tree contains duplicate taxon IDs.")
 
     id_to_idx = {tid: idx for idx, tid in enumerate(dm_ids)}
     if len(id_to_idx) != len(dm_ids):
@@ -635,9 +660,9 @@ def place(
     bb_ad2, bb_lens, bb_L, bb_order, _, _ = _compute_tree_ad2(
         bb_dm, bb_topo, parallel=500, threads=threads
     )
-    if math.isnan(bb_L):
+    if not math.isfinite(bb_L) or not np.all(np.isfinite(bb_lens)):
         raise ValueError(
-            "NaN distance encountered in backbone distance matrix. "
+            "Non-finite (NaN or Inf) distance encountered in backbone distance matrix. "
             "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
             "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
         )
@@ -657,8 +682,13 @@ def place(
     )
 
     bb_lens_out = bb_lens.copy()
+    pendant_out = pendant
+    distal_out = distal
     if neg_as_zero:
         bb_lens_out[bb_lens_out < 0.0] = 0.0
+        if len(query_ids) > 0:
+            pendant_out = np.maximum(pendant, 0.0)
+            distal_out = np.clip(distal, 0.0, bb_lens_out[edges])
     backbone_tree = Tree(bb_topo, bb_ids, bb_lens_out)
 
     return Placements(
@@ -666,8 +696,8 @@ def place(
         query_ids=query_ids,
         edges=edges,
         delta_L=delta_L,
-        pendant=pendant,
-        distal=distal,
+        pendant=pendant_out,
+        distal=distal_out,
         d_low=d_low,
         d_up=d_up,
     )

@@ -49,7 +49,7 @@ from ._c_bspr import (
     reindex_preorder,
     spr_apply,
 )
-from ._lazy_dm import LazyDistanceMatrix
+from ._lazy_dm import LazyDistanceMatrix, _as_c_symmetric
 
 
 def _parse_tol(tol: float) -> float:
@@ -277,6 +277,10 @@ def _bspr_dfree(
     r_cap = 0 if max_dist is None else int(max_dist)
     if r_cap < 0:
         raise ValueError(f"`max_dist` must be None or >= 0, got {r_cap}.")
+    if max_rounds is not None and int(max_rounds) < 0:
+        raise ValueError(f"`max_rounds` must be None or >= 0, got {max_rounds}.")
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
 
     is_lazy = isinstance(dm, LazyDistanceMatrix)
     if is_lazy and dm.is_dense:
@@ -287,12 +291,19 @@ def _bspr_dfree(
         dtype = dm.dtype
         m = len(dm)
     else:
-        dm = np.ascontiguousarray(dm)
+        dm = np.asarray(dm)
+        if dm.ndim != 2 or dm.shape[0] != dm.shape[1]:
+            raise ValueError(
+                f"Distance matrix must be square 2D, got shape {dm.shape}."
+            )
+        dm = _as_c_symmetric(dm)
         dtype = dm.dtype
-        if dtype not in (np.float32, np.float64):
-            dm = dm.astype(np.float64, copy=False)
-            dtype = dm.dtype
         m = dm.shape[0]
+        if m > 0 and not np.all(np.isfinite(dm.diagonal())):
+            raise ValueError("Non-finite distance encountered on distance matrix diagonal.")
+
+    if m < 3:
+        raise ValueError(f"BSPR requires at least 3 taxa, got {m}.")
 
     n = tree.shape[0]
     if n != 2 * m - 3:
@@ -302,7 +313,7 @@ def _bspr_dfree(
         lens = np.empty(n, dtype=dtype)
 
     max_t = get_num_threads()
-    avail_threads = max_t if threads is None else max(1, min(int(threads), max_t))
+    avail_threads = max_t if threads is None else min(int(threads), max_t)
     if avail_threads <= 1 or not parallel:
         use_par = False
         num_threads = 1
@@ -321,16 +332,27 @@ def _bspr_dfree(
         order = np.empty(n, dtype=np.intp)
         preorder_tree(tree, order, index, stack)
 
-    # Preorder-reindex so order[i] == index[i] == i (skip if already preordered and no delta_r_init)
+    # Validate delta_r_init usability before reindexing
+    use_delta_r_once = False
+    delta_r_exact = False
+    if delta_r_init is not None:
+        _, _, _, R_dr = delta_r_init
+        if R_dr < 3:
+            raise ValueError(f"Delta_R radius R={R_dr} must be >= 3 for BSPR.")
+        delta_r_exact = R_dr >= m - 1
+        # Only use Delta_R for Round 1 when it covers the full requested search radius
+        use_delta_r_once = delta_r_exact or (r_cap > 0 and r_cap <= R_dr - 2)
+
+    # Preorder-reindex so order[i] == index[i] == i (skip if already preordered and using delta_r_init)
     arange_n = np.arange(n, dtype=np.intp)
-    if delta_r_init is None:
+    if not use_delta_r_once:
         if np.array_equal(order, arange_n):
             index[:] = arange_n
         else:
             reindex_preorder(tree, order, tmp_tree, index)
 
-    ad2 = np.empty((2, n), dtype=dtype)
-    ad3_dummy = np.empty((1, 1), dtype=dtype)
+    ad2 = np.empty((2, n), dtype=np.float64)
+    ad3_dummy = np.empty((1, 1), dtype=np.float64)
     dv1_sub = np.empty(n, dtype=np.float64)
     dv2_sub = np.empty(n, dtype=np.float64)
     sizes = np.empty(n, dtype=np.intp)
@@ -347,10 +369,13 @@ def _bspr_dfree(
     if is_lazy:
         max_tile_bytes = 16 * 1024 * 1024
         tile_rows = max(4, min(64, max_tile_bytes // max(1, m * dtype.itemsize)))
-        dm_tile_buf = np.empty((tile_rows, m), dtype=dtype)
+        max_tile_elems = max(tile_rows * m, max_tile_bytes // dtype.itemsize)
+        dm_tile_buf = np.empty(max_tile_elems, dtype=dtype)
         dm_row0_buf = np.empty(m, dtype=dtype)
     else:
+        max_tile_bytes = 0
         tile_rows = 0
+        max_tile_elems = 0
         dm_tile_buf = None
         dm_row0_buf = None
 
@@ -402,17 +427,17 @@ def _bspr_dfree(
         precompute_ad2_and_dv(ad2, tree, order, dv1_sub, dv2_sub, sizes, deeps)
         return bal_lengths_d2_f64(lens, ad2, tree)
 
-    if delta_r_init is None:
-        init_L = best_L = _compute_ad2_and_L()
-    else:
+    if delta_r_exact:
         _, _, ad2_in, _ = delta_r_init
-        np.copyto(ad2, ad2_in)
+        ad2[:] = ad2_in
         precompute_ad2_and_dv(ad2, tree, order, dv1_sub, dv2_sub, sizes, deeps)
         init_L = best_L = bal_lengths_d2_f64(lens, ad2, tree)
+    else:
+        init_L = best_L = _compute_ad2_and_L()
 
-    if math.isnan(init_L):
+    if not math.isfinite(init_L) or not np.all(np.isfinite(lens)):
         raise ValueError(
-            "NaN distance encountered in BSPR input distance matrix. "
+            "Non-finite (NaN or Inf) distance encountered in BSPR input distance matrix. "
             "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
             "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
         )
@@ -461,11 +486,12 @@ def _bspr_dfree(
         large_taxa = np.empty(m, dtype=np.intp)
         large_w = np.empty(m, dtype=np.float64)
 
-    thr_stk_node = np.empty((n_thr, n), dtype=np.intp)
-    thr_stk_dap = np.empty((n_thr, n), dtype=np.float64)
-    thr_stk_dl = np.empty((n_thr, n), dtype=np.float64)
-    thr_stk_w = np.empty((n_thr, n), dtype=np.float64)
-    thr_stk_step = np.empty((n_thr, n), dtype=np.intp)
+    n_thr_stk = n_thr if (not is_lazy or use_delta_r_once) else 1
+    thr_stk_node = np.empty((n_thr_stk, n), dtype=np.intp)
+    thr_stk_dap = np.empty((n_thr_stk, n), dtype=np.float64)
+    thr_stk_dl = np.empty((n_thr_stk, n), dtype=np.float64)
+    thr_stk_w = np.empty((n_thr_stk, n), dtype=np.float64)
+    thr_stk_step = np.empty((n_thr_stk, n), dtype=np.intp)
 
     row_up = np.empty(n, dtype=np.float64)
     sib_vec = np.empty(n, dtype=np.float64)
@@ -660,7 +686,8 @@ def _bspr_dfree(
                     # move into s_heavy so stack invariant holds
                     np.copyto(lazy_skel_pool[s_heavy], lazy_skel_pool[s_light])
 
-        # Pass 2 (lazy): Preorder top-down `row_up` + tiled disjoint-pair matvec
+        # Pass 2 (lazy): Preorder top-down `row_up` + exact cross-block matvec
+        # Evaluates strictly C(m-1, 2) pairs across all internal nodes (vs O(m^2 log m))!
         row0 = dm.row_prefix(0, m, out=dm_row0_buf, threads=num_threads)
         init_row_up_root(row0, tree, row_up)
         for par in range(n):
@@ -679,27 +706,43 @@ def _bspr_dfree(
                 large_taxa,
                 large_w,
             )
-            a0 = 0
-            while a0 < ns:
-                a1 = min(a0 + tile_rows, ns)
-                nt = a1 - a0
-                tile_view = dm_tile_buf.ravel()[: nt * m].reshape(nt, m)
-                tile = dm.row_block(
-                    small_taxa[a0:a1], m, out=tile_view, threads=num_threads
+            if ns == 1 and nl == 1:
+                # Cherry fast path: single O(1) scalar distance lookup (zero OpenMP overhead)
+                d_val = float(dm[int(small_taxa[0]), int(large_taxa[0])])
+                sib_vec[large_nodes[0]] = small_w[0] * d_val
+                sib_vec[small_nodes[0]] = large_w[0] * d_val
+            else:
+                tile_rows_nl = max(1, min(64, max_tile_elems // max(1, nl)))
+                large_cols = large_taxa[:nl]
+                col_dm_large = (
+                    dm.subset(large_cols, materialize_limit=0)
+                    if ns > tile_rows_nl
+                    else None
                 )
-                pass2_lazy_matvec_tile(
-                    tile,
-                    nt,
-                    a0 == 0,
-                    small_nodes[a0:a1],
-                    small_w[a0:a1],
-                    large_nodes,
-                    large_taxa,
-                    large_w,
-                    nl,
-                    sib_vec,
-                )
-                a0 = a1
+                a0 = 0
+                while a0 < ns:
+                    a1 = min(a0 + tile_rows_nl, ns)
+                    nt = a1 - a0
+                    tile_view = dm_tile_buf[: nt * nl].reshape(nt, nl)
+                    tile = dm.cross_block(
+                        small_taxa[a0:a1],
+                        large_cols,
+                        col_dm=col_dm_large,
+                        out=tile_view,
+                        threads=num_threads,
+                    )
+                    pass2_lazy_matvec_tile(
+                        tile,
+                        nt,
+                        a0 == 0,
+                        small_nodes[a0:a1],
+                        small_w[a0:a1],
+                        large_nodes,
+                        large_w,
+                        nl,
+                        sib_vec,
+                    )
+                    a0 = a1
             pass2_lazy_finish_node(
                 par,
                 tree,
@@ -724,7 +767,6 @@ def _bspr_dfree(
     tol4 = 4.0 * tol
     n_moves = 0
     n_rounds = 0
-    use_delta_r_once = delta_r_init is not None
 
     while True:
         if max_rounds is not None and n_rounds >= max_rounds:
@@ -733,8 +775,6 @@ def _bspr_dfree(
         if use_delta_r_once:
             keys_dr, vals_dr, _, R_dr = delta_r_init
             r_eff = R_dr - 2 if r_cap == 0 else min(r_cap, R_dr - 2)
-            if r_eff < 1:
-                raise ValueError(f"Delta_R radius R={R_dr} must be >= 3 for BSPR.")
             best_dls.fill(0.0)
             best_prunes.fill(0)
             best_dirs.fill(0)
@@ -773,7 +813,6 @@ def _bspr_dfree(
         if best_dl >= -tol:
             break
 
-        n_rounds += 1
         np.copyto(prev_tree, tree)
         np.copyto(prev_order, order)
         np.copyto(prev_lens, lens)
@@ -792,6 +831,7 @@ def _bspr_dfree(
                 break
             best_L = new_L
             n_moves += 1
+            n_rounds += 1
         else:
             chosen = _select_disjoint_spr_batch(
                 tree, deeps, best_dls, best_prunes, best_dirs, best_regs, tol4
@@ -830,9 +870,11 @@ def _bspr_dfree(
                     break
                 best_L = new_L
                 n_moves += 1
+                n_rounds += 1
             else:
                 best_L = new_L
                 n_moves += len(chosen)
+                n_rounds += 1
 
     if return_stats:
         return tree, lens, {

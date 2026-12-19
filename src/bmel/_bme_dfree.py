@@ -35,7 +35,7 @@ from ._c_bnni import (
     calc_sizes_deeps,
     preorder_tree,
 )
-from ._lazy_dm import LazyDistanceMatrix
+from ._lazy_dm import LazyDistanceMatrix, _as_c_symmetric
 
 
 def _compute_tree_ad2(
@@ -61,6 +61,8 @@ def _compute_tree_ad2(
     sizes : ndarray of shape (n,), intp
     deeps : ndarray of shape (n,), intp
     """
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
     is_lazy = isinstance(dm, LazyDistanceMatrix)
     if is_lazy and dm.is_dense:
         dm = dm._state["data"]
@@ -70,12 +72,16 @@ def _compute_tree_ad2(
         dtype = dm.dtype
         m_dm = len(dm)
     else:
-        dm = np.ascontiguousarray(dm)
+        dm = np.asarray(dm)
+        if dm.ndim != 2 or dm.shape[0] != dm.shape[1]:
+            raise ValueError(
+                f"Distance matrix must be square 2D, got shape {dm.shape}."
+            )
+        dm = _as_c_symmetric(dm)
         dtype = dm.dtype
-        if dtype not in (np.float32, np.float64):
-            dm = dm.astype(np.float64, copy=False)
-            dtype = dm.dtype
         m_dm = dm.shape[0]
+        if m_dm > 0 and not np.all(np.isfinite(dm.diagonal())):
+            raise ValueError("Non-finite distance encountered on distance matrix diagonal.")
 
     tree = np.ascontiguousarray(tree, dtype=np.intp)
     n = int(tree.shape[0])
@@ -86,7 +92,7 @@ def _compute_tree_ad2(
         raise ValueError(f"Tree has {B} taxa, but distance matrix has only {m_dm}.")
 
     max_t = get_num_threads()
-    avail_threads = max_t if threads is None else max(1, min(int(threads), max_t))
+    avail_threads = max_t if threads is None else min(int(threads), max_t)
     if avail_threads <= 1 or not parallel:
         use_par = False
         num_threads = 1
@@ -109,8 +115,8 @@ def _compute_tree_ad2(
     deeps = np.empty(n, dtype=np.intp)
     calc_sizes_deeps(tree, order, sizes, deeps)
 
-    ad2 = np.empty((2, n), dtype=dtype)
-    ad3_dummy = np.empty((4, 1), dtype=dtype)
+    ad2 = np.empty((2, n), dtype=np.float64)
+    ad3_dummy = np.empty((4, 1), dtype=np.float64)
     lens = np.empty(n, dtype=dtype)
 
     n_thr = num_threads if use_par else 1
@@ -206,6 +212,12 @@ def _bme_dfree(
     lens : ndarray of shape (2m - 3,), dtype
     stats : dict (only if `return_stats=True`)
     """
+    if int(max_depth) < 0:
+        raise ValueError(f"`max_depth` must be >= 0, got {max_depth!r}.")
+    max_depth = int(max_depth)
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
+
     is_lazy = isinstance(dm, LazyDistanceMatrix)
     if is_lazy and dm.is_dense:
         # Zero-copy unwrap for dense-backed LazyDistanceMatrix
@@ -216,19 +228,23 @@ def _bme_dfree(
         dtype = dm.dtype
         m = len(dm)
     else:
-        dm = np.ascontiguousarray(dm)
+        dm = np.asarray(dm)
+        if dm.ndim != 2 or dm.shape[0] != dm.shape[1]:
+            raise ValueError(
+                f"Distance matrix must be square 2D, got shape {dm.shape}."
+            )
+        dm = _as_c_symmetric(dm)
         dtype = dm.dtype
-        if dtype not in (np.float32, np.float64):
-            dm = dm.astype(np.float64, copy=False)
-            dtype = dm.dtype
         m = dm.shape[0]
+        if m > 0 and not np.all(np.isfinite(dm.diagonal())):
+            raise ValueError("Non-finite distance encountered on distance matrix diagonal.")
 
     if m < 3:
         raise ValueError("Distance matrix must contain at least 3 taxa.")
 
     N = 2 * m - 3
     max_t = get_num_threads()
-    avail_threads = max_t if threads is None else max(1, min(int(threads), max_t))
+    avail_threads = max_t if threads is None else min(int(threads), max_t)
 
     if avail_threads <= 1 or not parallel:
         num_threads = 1
@@ -267,9 +283,9 @@ def _bme_dfree(
         d12 = dm[1, 2]
         d01 = dm[0, 1]
         d02 = dm[0, 2]
-        if math.isnan(d12) or math.isnan(d01) or math.isnan(d02):
+        if not (math.isfinite(d12) and math.isfinite(d01) and math.isfinite(d02)):
             raise ValueError(
-                "Distance matrix contains NaN in initial triplet (taxa 0..2). "
+                "Distance matrix contains non-finite (NaN or Inf) value in initial triplet (taxa 0..2). "
                 "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
                 "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
             )
@@ -289,15 +305,15 @@ def _bme_dfree(
         if B > m:
             raise ValueError(f"Backbone has {B} taxa, exceeding distance matrix size {m}.")
         tree[:n_bb] = bb
-        ad2_bb, _, init_L, ord_bb, sz_bb, dp_bb = _compute_tree_ad2(
+        ad2_bb, lens_bb, init_L, ord_bb, sz_bb, dp_bb = _compute_tree_ad2(
             dm,
             tree[:n_bb],
             parallel=parallel,
             threads=threads,
         )
-        if math.isnan(init_L):
+        if not math.isfinite(init_L) or not np.all(np.isfinite(lens_bb)):
             raise ValueError(
-                "NaN distance encountered in backbone distance matrix. "
+                "Non-finite (NaN or Inf) distance encountered in backbone distance matrix. "
                 "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
                 "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
             )
@@ -381,9 +397,9 @@ def _bme_dfree(
                 chunk_min_i,
                 chunk_min_len,
             )
-            if math.isnan(adk[0, 0]) or math.isnan(adk[1, 0]):
+            if not (math.isfinite(adk[0, 0]) and math.isfinite(adk[1, 0])):
                 raise ValueError(
-                    f"NaN distance encountered at taxon {k}. "
+                    f"Non-finite (NaN or Inf) distance encountered at taxon {k}. "
                     "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
                     "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
                 )
@@ -460,9 +476,9 @@ def _bme_dfree(
                 chunk_min_i,
                 chunk_min_len,
             )
-            if math.isnan(adk[0, 0]) or math.isnan(adk[1, 0]):
+            if not (math.isfinite(adk[0, 0]) and math.isfinite(adk[1, 0])):
                 raise ValueError(
-                    f"NaN distance encountered at taxon {k}. "
+                    f"Non-finite (NaN or Inf) distance encountered at taxon {k}. "
                     "For alignments with zero-overlap or saturated pairs, pass `max_dist` "
                     "(e.g., 1.0 for pdist, 5.0 for DNA JC69/K2P, 20.0 for protein JC20)."
                 )
@@ -625,6 +641,10 @@ def _bme_dfree(
 
     # Final exact balanced branch lengths from `ad2` alone in O(n)
     bal_lengths_d2(lens, ad2, tree)
+    if not np.all(np.isfinite(lens)):
+        raise ValueError(
+            "Non-finite (NaN or Inf) branch length computed; check input distance matrix."
+        )
 
     if return_stats:
         return tree, lens, {"s_history": s_history}

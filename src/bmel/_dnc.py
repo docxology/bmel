@@ -39,6 +39,213 @@ _SMALL_CLUSTER_MAX = 500
 _MIN_PAR_CLUSTERS = 4
 
 
+def _has_callable_backend(dm) -> bool:
+    """Return True if ``dm`` is or wraps a Python ``'callable'`` backend."""
+    cur = dm
+    while isinstance(cur, LazyDistanceMatrix):
+        b = cur.backend
+        if b == "callable":
+            return True
+        if b == "virtual_anchor":
+            cur = cur._state["inner"]
+        elif b == "indexed_lazy":
+            cur = cur._state["base"]
+        else:
+            return False
+    return False
+
+
+def _zero_copy_subset(dm_in: LazyDistanceMatrix, idx: np.ndarray) -> LazyDistanceMatrix:
+    """Return a zero-copy subset view of ``dm_in`` in :math:`O(|\\text{idx}|)` RAM."""
+    cur = dm_in
+    cur_idx = np.ascontiguousarray(idx, dtype=np.intp)
+    while True:
+        b = cur.backend
+        if b == "virtual_anchor" and cur_idx.size > 0 and int(cur_idx.min()) >= 2:
+            cur = cur._state["inner"]
+            cur_idx = cur_idx - 2
+        elif b == "indexed_lazy":
+            cur_idx = np.ascontiguousarray(cur._state["idx"][cur_idx], dtype=np.intp)
+            cur = cur._state["base"]
+        elif b in ("dense", "indexed_dense", "condensed", "indexed_condensed"):
+            return cur.subset(cur_idx, materialize_limit=0)
+        elif b in ("dna", "protein", "features"):
+            new_ids = tuple(cur.ids[int(i)] for i in cur_idx)
+            return LazyDistanceMatrix(
+                None,
+                cur.metric,
+                ids=new_ids,
+                dtype=cur.dtype,
+                _backend="indexed_lazy",
+                _state={"n": int(cur_idx.shape[0]), "base": cur, "idx": cur_idx},
+            )
+        else:
+            return cur.subset(cur_idx, materialize_limit=0)
+
+
+def _select_strided_backbone(
+    m: int, B: int, has_virtual_anchors: bool
+) -> tuple[np.ndarray, np.ndarray]:
+    """Deterministically select ``B`` evenly-spaced backbone indices from ``0..m-1``.
+
+    Uses zero-RNG integer striding (100% reproducible and phylum-stratified on
+    taxonomically sorted inputs):
+
+    * At the root (``has_virtual_anchors=False``), pins root taxon ``0`` and
+      strides across ``0..m-1`` via ``(k * (m - 1)) // (B - 1)``.
+    * Inside recursive subproblems (``has_virtual_anchors=True``), pins virtual
+      anchors ``0`` (V) and ``1`` (U) at backbone positions ``0`` and ``1`` and
+      selects ``B - 2`` interior quantiles
+      ``2 + ((k + 1) * (m - 2)) // (B - 1)`` from ``2..m-1`` so the subproblem
+      is partitioned into ``B - 1`` balanced chunks.
+    """
+    if has_virtual_anchors:
+        c = m - 2
+        b_q = B - 2
+        q_stride = 2 + ((np.arange(b_q, dtype=np.int64) + 1) * c) // (b_q + 1)
+        local_bb = np.empty(B, dtype=np.intp)
+        local_bb[0] = 0
+        local_bb[1] = 1
+        local_bb[2:] = q_stride
+    else:
+        local_bb = ((np.arange(B, dtype=np.int64) * (m - 1)) // (B - 1)).astype(
+            np.intp, copy=False
+        )
+    is_bb = np.zeros(m, dtype=bool)
+    is_bb[local_bb] = True
+    local_q = np.flatnonzero(~is_bb).astype(np.intp, copy=False)
+    return local_bb, local_q
+
+
+def _splice_virtual_anchors(
+    m: int,
+    bb_topo: np.ndarray,
+    bb_lens: np.ndarray,
+    edge_locals: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]],
+    local_bb_pos: np.ndarray,
+    local_q_pos: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact :math:`O(m)` Virtual-Anchor splicing of solved edge clusters onto backbone."""
+    n_bb = int(bb_topo.shape[0])
+    n_tot = 2 * m - 3
+    out_topo = np.empty((n_tot, 4), dtype=np.intp)
+    out_lens = np.empty(n_tot, dtype=np.float64)
+    out_topo[:n_bb] = bb_topo
+    out_lens[:n_bb] = bb_lens
+
+    # Remap backbone tip taxa from local 0..B-1 to local_bb_pos[0..B-1]
+    # (local_bb_pos[0] == 0 always, so root taxon 0 stays unchanged).
+    bb_leaf_mask = out_topo[:n_bb, 0] == 0
+    out_topo[:n_bb][bb_leaf_mask, 1] = local_bb_pos[out_topo[:n_bb][bb_leaf_mask, 1]]
+
+    next_slot = n_bb
+
+    ordered_edges = ([0] if 0 in edge_locals else []) + sorted(
+        e for e in edge_locals if e != 0
+    )
+
+    for e in ordered_edges:
+        q_arr, loc_topo, loc_lens, rad_V, rad_U = edge_locals[e]
+        n_loc = int(loc_topo.shape[0])
+
+        # Locate the leaf node representing taxon 1 (virtual_U)
+        u_leaf = -1
+        for v in range(1, n_loc):
+            if int(loc_topo[v, 0]) == 0 and int(loc_topo[v, 1]) == 1:
+                u_leaf = v
+                break
+        if u_leaf < 0:
+            raise RuntimeError("Virtual anchor U (taxon 1) not found in local tree.")
+
+        if e == 0:
+            old0 = next_slot
+            next_slot += 1
+            old_l = int(out_topo[0, 0])
+            old_r = int(out_topo[0, 1])
+            out_topo[old0, 0] = old_l
+            out_topo[old0, 1] = old_r
+            out_topo[old_l, 2] = old0
+            out_topo[old_r, 2] = old0
+
+            mapping = np.empty(n_loc, dtype=np.intp)
+            mapping[0] = 0
+            mapping[u_leaf] = old0
+            for v in range(1, n_loc):
+                if v != u_leaf:
+                    mapping[v] = next_slot
+                    next_slot += 1
+
+            for v in range(n_loc):
+                if v == u_leaf:
+                    continue
+                mv = int(mapping[v])
+                lft = int(loc_topo[v, 0])
+                rgt = int(loc_topo[v, 1])
+                if lft == 0:
+                    out_topo[mv, 0] = 0
+                    out_topo[mv, 1] = int(local_q_pos[int(q_arr[rgt - 2])])
+                else:
+                    out_topo[mv, 0] = int(mapping[lft])
+                    out_topo[mv, 1] = int(mapping[rgt])
+
+                if v == 0:
+                    out_topo[mv, 2] = 0
+                    out_topo[mv, 3] = 0
+                    out_lens[mv] = float(loc_lens[0]) - rad_V
+                else:
+                    out_topo[mv, 2] = int(mapping[int(loc_topo[v, 2])])
+                    out_topo[mv, 3] = int(mapping[int(loc_topo[v, 3])])
+                    out_lens[mv] = float(loc_lens[v])
+
+            out_topo[old0, 2] = int(mapping[int(loc_topo[u_leaf, 2])])
+            out_topo[old0, 3] = int(mapping[int(loc_topo[u_leaf, 3])])
+            out_lens[old0] = float(loc_lens[u_leaf]) - rad_U
+        else:
+            par_e = int(out_topo[e, 2])
+            sib_e = int(out_topo[e, 3])
+            side_e = 0 if int(out_topo[par_e, 0]) == e else 1
+
+            mapping = np.empty(n_loc, dtype=np.intp)
+            mapping[u_leaf] = e
+            for v in range(n_loc):
+                if v != u_leaf:
+                    mapping[v] = next_slot
+                    next_slot += 1
+
+            top_e = int(mapping[0])
+
+            for v in range(n_loc):
+                if v == u_leaf:
+                    continue
+                mv = int(mapping[v])
+                lft = int(loc_topo[v, 0])
+                rgt = int(loc_topo[v, 1])
+                if lft == 0:
+                    out_topo[mv, 0] = 0
+                    out_topo[mv, 1] = int(local_q_pos[int(q_arr[rgt - 2])])
+                else:
+                    out_topo[mv, 0] = int(mapping[lft])
+                    out_topo[mv, 1] = int(mapping[rgt])
+
+                if v == 0:
+                    out_topo[mv, 2] = par_e
+                    out_topo[mv, 3] = sib_e
+                    out_lens[mv] = float(loc_lens[0]) - rad_V
+                else:
+                    out_topo[mv, 2] = int(mapping[int(loc_topo[v, 2])])
+                    out_topo[mv, 3] = int(mapping[int(loc_topo[v, 3])])
+                    out_lens[mv] = float(loc_lens[v])
+
+            out_topo[par_e, side_e] = top_e
+            out_topo[sib_e, 3] = top_e
+
+            out_topo[e, 2] = int(mapping[int(loc_topo[u_leaf, 2])])
+            out_topo[e, 3] = int(mapping[int(loc_topo[u_leaf, 3])])
+            out_lens[e] = float(loc_lens[u_leaf]) - rad_U
+
+    return out_topo, out_lens
+
+
 def _remap_topology_taxa(
     topo: np.ndarray,
     lens: np.ndarray,
@@ -199,402 +406,339 @@ def _dnc_recursive(
     stats: dict,
     active_perm: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Recursive Virtual-Anchor Divide-and-Conquer BME core.
+    """Iterative-stack Virtual-Anchor Divide-and-Conquer BME core.
 
-    When ``active_perm`` is provided (length ``m``), local taxon ``i`` refers to
-    index ``active_perm[i]`` in ``dm_in`` with zero full-dataset copy via
-    :meth:`LazyDistanceMatrix.cross_block`.
+    Uses an explicit work stack (immune to Python ``RecursionError`` even on
+    pathological caterpillar/comb trees) and zero-copy subset views across
+    recursion levels so peak memory remains :math:`O(N)`.
     """
-    is_lazy = isinstance(dm_in, LazyDistanceMatrix)
-    if is_lazy and dm_in.is_dense:
-        dm_in = dm_in._state["data"]
-        is_lazy = False
+    root_frame = {
+        "phase": 0,
+        "dm_in": dm_in,
+        "backbone_topo": backbone_topo,
+        "depth": depth,
+        "active_perm": active_perm,
+        "has_virtual_anchors": False,
+        "parent": None,
+        "parent_edge_info": None,
+    }
+    work_stack: list[dict] = [root_frame]
+    root_result: tuple[np.ndarray, np.ndarray] | None = None
 
-    m = (
-        int(active_perm.shape[0])
-        if active_perm is not None
-        else (len(dm_in) if is_lazy else int(dm_in.shape[0]))
-    )
-    stats["max_depth"] = max(stats["max_depth"], depth)
-    stats["n_subproblems"] += 1
+    def _deliver(frame: dict, res_topo: np.ndarray, res_lens: np.ndarray):
+        nonlocal root_result
+        par = frame["parent"]
+        if par is None:
+            root_result = (res_topo, res_lens)
+        else:
+            e, q_arr, rad_V, rad_U = frame["parent_edge_info"]
+            par["edge_locals"][e] = (q_arr, res_topo, res_lens, rad_V, rad_U)
 
-    # Base case
-    if backbone_topo is None and m <= max_size:
-        if active_perm is not None:
+    while work_stack:
+        frame = work_stack.pop()
+
+        if frame["phase"] == 1:
+            out_topo, out_lens = _splice_virtual_anchors(
+                frame["m"],
+                frame["bb_topo"],
+                frame["bb_lens"],
+                frame["edge_locals"],
+                frame["local_bb_pos"],
+                frame["local_q_pos"],
+            )
+            _deliver(frame, out_topo, out_lens)
+            continue
+
+        cur_dm = frame["dm_in"]
+        cur_bb_topo = frame["backbone_topo"]
+        cur_depth = frame["depth"]
+        cur_perm = frame["active_perm"]
+        has_va = frame["has_virtual_anchors"]
+        # Release dm_in reference from frame early so ancestor buffers can be freed
+        frame["dm_in"] = None
+
+        is_lazy = isinstance(cur_dm, LazyDistanceMatrix)
+        if is_lazy and cur_dm.is_dense:
+            cur_dm = cur_dm._state["data"]
+            is_lazy = False
+
+        m = (
+            int(cur_perm.shape[0])
+            if cur_perm is not None
+            else (len(cur_dm) if is_lazy else int(cur_dm.shape[0]))
+        )
+        stats["max_depth"] = max(stats["max_depth"], cur_depth)
+        stats["n_subproblems"] += 1
+
+        # Base case
+        if cur_bb_topo is None and m <= max_size:
+            if cur_perm is not None:
+                if is_lazy:
+                    dm_sub = cur_dm.subset(cur_perm)
+                    if m <= 4096:
+                        dm_sub = dm_sub.to_dense(threads=threads)
+                else:
+                    dm_sub = np.ascontiguousarray(cur_dm[np.ix_(cur_perm, cur_perm)])
+            else:
+                dm_sub = cur_dm
+            res_t, res_l = _build_and_refine_base(
+                dm_sub,
+                radius=radius,
+                do_nni=do_nni,
+                do_spr=do_spr,
+                batch=batch,
+                spr_radius=spr_radius,
+                tol=tol,
+                threads=threads,
+            )
+            _deliver(frame, res_t, res_l)
+            continue
+
+        # Step 1: Build or accept backbone (strided integer selection per D-005 when no user backbone)
+        if cur_bb_topo is not None:
+            n_bb = int(cur_bb_topo.shape[0])
+            B = (n_bb + 3) // 2
+            bb_topo = cur_bb_topo.copy()
+            local_bb_pos = np.arange(B, dtype=np.intp)
+            local_q_pos = np.arange(B, m, dtype=np.intp)
+            bb_indices = cur_perm[local_bb_pos] if cur_perm is not None else local_bb_pos
             if is_lazy:
-                dm_sub = dm_in.subset(active_perm)
-                if m <= 4096:
-                    dm_sub = dm_sub.to_dense(threads=threads)
+                col_dm = cur_dm.subset(bb_indices)
+                dm_bb = col_dm.to_dense(threads=threads) if B <= 4096 else col_dm
             else:
-                dm_sub = np.ascontiguousarray(dm_in[np.ix_(active_perm, active_perm)])
+                col_dm = None
+                dm_bb = np.ascontiguousarray(cur_dm[np.ix_(bb_indices, bb_indices)])
         else:
-            dm_sub = dm_in
-        return _build_and_refine_base(
-            dm_sub,
-            radius=radius,
-            do_nni=do_nni,
-            do_spr=do_spr,
-            batch=batch,
-            spr_radius=spr_radius,
-            tol=tol,
+            B = min(max_size, m)
+            n_bb = 2 * B - 3
+            local_bb_pos, local_q_pos = _select_strided_backbone(m, B, has_va)
+            bb_indices = cur_perm[local_bb_pos] if cur_perm is not None else local_bb_pos
+            if is_lazy:
+                col_dm = cur_dm.subset(bb_indices)
+                dm_bb = col_dm.to_dense(threads=threads) if B <= 4096 else col_dm
+            else:
+                col_dm = None
+                dm_bb = np.ascontiguousarray(cur_dm[np.ix_(bb_indices, bb_indices)])
+            bb_topo, _ = _build_and_refine_base(
+                dm_bb,
+                radius=radius,
+                do_nni=do_nni,
+                do_spr=do_spr,
+                batch=batch,
+                spr_radius=spr_radius,
+                tol=tol,
+                threads=threads,
+            )
+
+        # Step 2: Exact backbone ad2 & balanced lengths
+        bb_ad2, bb_lens, bb_L, bb_order, _, _ = _compute_tree_ad2(
+            dm_bb, bb_topo, parallel=500, threads=threads
+        )
+        if not math.isfinite(bb_L) or not np.all(np.isfinite(bb_lens)):
+            raise ValueError(
+                "Non-finite (NaN or Inf) distance encountered in backbone distance matrix. "
+                "For alignments with zero-overlap or saturated pairs, pass `max_dist`."
+            )
+
+        Q = m - B
+        if Q == 0:
+            _deliver(frame, bb_topo, bb_lens)
+            continue
+
+        # Step 3: Exact fixed-backbone placement of remaining Q queries (zero full-N copy!)
+        q_global = cur_perm[local_q_pos] if cur_perm is not None else local_q_pos
+        edges, _, _, _, d_low, d_up = _place_queries_on_backbone(
+            bb_topo,
+            bb_ad2,
+            bb_order,
+            cur_dm,
+            B,
+            Q,
+            query_indices=q_global,
+            bb_indices=bb_indices,
+            col_dm=col_dm,
+            parallel=500,
             threads=threads,
         )
 
-    # Step 1: Build or accept backbone on leading B taxa (0..B-1)
-    if backbone_topo is not None:
-        n_bb = int(backbone_topo.shape[0])
-        B = (n_bb + 3) // 2
-        bb_topo = backbone_topo.copy()
-        bb_indices = (
-            active_perm[:B] if active_perm is not None else np.arange(B, dtype=np.intp)
-        )
-        if is_lazy:
-            col_dm = dm_in.subset(bb_indices)
-            dm_bb = col_dm.to_dense(threads=threads) if B <= 4096 else col_dm
-        else:
-            col_dm = None
-            dm_bb = (
-                np.ascontiguousarray(dm_in[:B, :B])
-                if active_perm is None
-                else np.ascontiguousarray(dm_in[np.ix_(bb_indices, bb_indices)])
-            )
-        if B == m:
-            _, bb_lens, bb_L, _, _, _ = _compute_tree_ad2(
-                dm_bb, bb_topo, parallel=500, threads=threads
-            )
-            if math.isnan(bb_L):
-                raise ValueError("NaN distance encountered in backbone distance matrix.")
-            if do_nni:
-                bb_topo, bb_lens = _bnni_dfree(
-                    dm_bb, bb_topo, lens=bb_lens, tol=tol, batch=batch, parallel=500, threads=threads
+        # Group query offsets (0..Q-1) by backbone edge
+        edge_groups: dict[int, list[int]] = {}
+        for qi in range(Q):
+            e = int(edges[qi])
+            edge_groups.setdefault(e, []).append(qi)
+
+        # Degenerate zero-distance star safeguard: when every query is at exact
+        # zero distance from the backbone (100% tied across all n_bb edges),
+        # distribute queries evenly across backbone edges (mathematically exact
+        # zero-length star, avoiding O(N/B) depth blowup).
+        if (
+            len(edge_groups) == 1
+            and Q > max_size
+            and n_bb > 1
+            and float(np.max(np.abs(bb_ad2))) == 0.0
+            and float(np.max(np.abs(d_low))) == 0.0
+            and float(np.max(np.abs(d_up))) == 0.0
+        ):
+            edge_groups = {}
+            for qi in range(Q):
+                edge_groups.setdefault(qi % n_bb, []).append(qi)
+
+        # Step 4: Solve each non-empty edge cluster with Virtual Anchors (0=V=e^U, 1=U=e^L)
+        edge_locals: dict[
+            int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]
+        ] = {}
+        small_jobs: list[
+            tuple[int, np.ndarray, float, float, float, np.ndarray, np.ndarray]
+        ] = []
+        large_jobs: list[
+            tuple[int, np.ndarray, float, float, float, np.ndarray, np.ndarray]
+        ] = []
+
+        for e, q_list in edge_groups.items():
+            q_arr = np.asarray(q_list, dtype=np.intp)
+            c = int(q_arr.shape[0])
+
+            if e == 0:
+                l0 = int(bb_topo[0, 0])
+                r0 = int(bb_topo[0, 1])
+                d_uv = 0.5 * (float(bb_ad2[1, l0]) + float(bb_ad2[1, r0]))
+                rad_U = 0.5 * float(bb_ad2[0, l0])
+                rad_V = 0.0
+            else:
+                d_uv = 0.5 * (float(bb_ad2[0, e]) + float(bb_ad2[1, e]))
+                le = int(bb_topo[e, 0])
+                rad_U = 0.0 if le == 0 else 0.5 * float(bb_ad2[0, le])
+                sib_e = int(bb_topo[e, 3])
+                rad_V = 0.5 * float(bb_ad2[1, sib_e])
+
+            dv_q = d_up[q_arr]
+            du_q = d_low[q_arr]
+
+            if c == 1:
+                loc_topo = np.array(
+                    [[1, 2, 0, 0], [0, 1, 0, 2], [0, 2, 0, 1]], dtype=np.intp
                 )
-            if do_spr:
-                bb_topo, bb_lens = _bspr_dfree(
-                    dm_bb, bb_topo, lens=bb_lens, max_dist=spr_radius, tol=tol, batch=batch, parallel=500, threads=threads
+                dv0 = float(dv_q[0])
+                du0 = float(du_q[0])
+                loc_lens = np.array(
+                    [
+                        0.5 * (d_uv + dv0 - du0),
+                        0.5 * (d_uv + du0 - dv0),
+                        0.5 * (dv0 + du0 - d_uv),
+                    ],
+                    dtype=np.float64,
                 )
-            return bb_topo, bb_lens
-    else:
-        B = min(max_size, m)
-        n_bb = 2 * B - 3
-        bb_indices = (
-            active_perm[:B] if active_perm is not None else np.arange(B, dtype=np.intp)
-        )
-        if is_lazy:
-            col_dm = dm_in.subset(bb_indices)
-            dm_bb = col_dm.to_dense(threads=threads) if B <= 4096 else col_dm
-        else:
-            col_dm = None
-            dm_bb = (
-                np.ascontiguousarray(dm_in[:B, :B])
-                if active_perm is None
-                else np.ascontiguousarray(dm_in[np.ix_(bb_indices, bb_indices)])
-            )
-        bb_topo, _ = _build_and_refine_base(
-            dm_bb,
-            radius=radius,
-            do_nni=do_nni,
-            do_spr=do_spr,
-            batch=batch,
-            spr_radius=spr_radius,
-            tol=tol,
-            threads=threads,
-        )
-
-    # Step 2: Exact backbone ad2 & balanced lengths
-    bb_ad2, bb_lens, bb_L, bb_order, _, _ = _compute_tree_ad2(
-        dm_bb, bb_topo, parallel=500, threads=threads
-    )
-    if math.isnan(bb_L):
-        raise ValueError(
-            "NaN distance encountered in backbone distance matrix. "
-            "For alignments with zero-overlap or saturated pairs, pass `max_dist`."
-        )
-
-    Q = m - B
-    if Q == 0:
-        return bb_topo, bb_lens
-
-    # Step 3: Exact fixed-backbone placement of queries B..m-1 (zero full-N copy!)
-    q_global = active_perm[B:] if active_perm is not None else None
-    edges, _, _, _, d_low, d_up = _place_queries_on_backbone(
-        bb_topo,
-        bb_ad2,
-        bb_order,
-        dm_in,
-        B,
-        Q,
-        query_indices=q_global,
-        bb_indices=bb_indices if active_perm is not None else None,
-        col_dm=col_dm if active_perm is not None else None,
-        parallel=500,
-        threads=threads,
-    )
-
-    # Group query offsets (0..Q-1) by backbone edge
-    edge_groups: dict[int, list[int]] = {}
-    for qi in range(Q):
-        e = int(edges[qi])
-        edge_groups.setdefault(e, []).append(qi)
-
-    # Step 4: Solve each non-empty edge cluster with Virtual Anchors (0=V=e^U, 1=U=e^L)
-    # Hybrid parallelism:
-    #   - c == 1: closed-form O(1) 3-taxon tree
-    #   - 2 <= c <= _SMALL_CLUSTER_MAX (base-case): concurrent ThreadPoolExecutor (threads=1/worker)
-    #   - large / recursive clusters: sequential with full OpenMP parallelism inside
-    edge_locals: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray, float, float]] = {}
-    small_jobs: list[tuple[int, np.ndarray, float, float, float, np.ndarray, np.ndarray]] = []
-    large_jobs: list[tuple[int, np.ndarray, float, float, float, np.ndarray, np.ndarray]] = []
-
-    for e, q_list in edge_groups.items():
-        q_arr = np.asarray(q_list, dtype=np.intp)
-        c = int(q_arr.shape[0])
-
-        if e == 0:
-            l0 = int(bb_topo[0, 0])
-            r0 = int(bb_topo[0, 1])
-            d_uv = 0.5 * (float(bb_ad2[1, l0]) + float(bb_ad2[1, r0]))
-            rad_U = 0.5 * float(bb_ad2[0, l0])
-            rad_V = 0.0
-        else:
-            d_uv = 0.5 * (float(bb_ad2[0, e]) + float(bb_ad2[1, e]))
-            le = int(bb_topo[e, 0])
-            rad_U = 0.0 if le == 0 else 0.5 * float(bb_ad2[0, le])
-            sib_e = int(bb_topo[e, 3])
-            rad_V = 0.5 * float(bb_ad2[1, sib_e])
-
-        dv_q = d_up[q_arr]
-        du_q = d_low[q_arr]
-
-        if c == 1:
-            # Exact closed-form 3-taxon tree on (0=V, 1=U, 2=q)
-            loc_topo = np.array(
-                [[1, 2, 0, 0], [0, 1, 0, 2], [0, 2, 0, 1]], dtype=np.intp
-            )
-            dv0 = float(dv_q[0])
-            du0 = float(du_q[0])
-            loc_lens = np.array(
-                [
-                    0.5 * (d_uv + dv0 - du0),
-                    0.5 * (d_uv + du0 - dv0),
-                    0.5 * (dv0 + du0 - d_uv),
-                ],
-                dtype=np.float64,
-            )
-            stats["n_subproblems"] += 1
-            edge_locals[e] = (q_arr, loc_topo, loc_lens, rad_V, rad_U)
-        elif c <= _SMALL_CLUSTER_MAX and c + 2 <= max_size:
-            small_jobs.append((e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q))
-        else:
-            large_jobs.append((e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q))
-
-    dt = dm_in.dtype
-
-    def _solve_small_job(job):
-        e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q = job
-        c = int(q_arr.shape[0])
-        q_taxa = q_global[q_arr] if q_global is not None else (B + q_arr)
-        dm_loc = np.zeros((c + 2, c + 2), dtype=dt)
-        dm_loc[0, 1] = dm_loc[1, 0] = dt.type(d_uv)
-        dm_loc[0, 2:] = dm_loc[2:, 0] = dv_q.astype(dt, copy=False)
-        dm_loc[1, 2:] = dm_loc[2:, 1] = du_q.astype(dt, copy=False)
-        if not is_lazy:
-            dm_loc[2:, 2:] = dm_in[np.ix_(q_taxa, q_taxa)]
-        else:
-            sub_inner = dm_in.subset(q_taxa)
-            dm_loc[2:, 2:] = sub_inner.to_dense(threads=1)
-        loc_topo, loc_lens = _build_and_refine_base(
-            dm_loc,
-            radius=radius,
-            do_nni=do_nni,
-            do_spr=do_spr,
-            batch=batch,
-            spr_radius=spr_radius,
-            tol=tol,
-            threads=1,
-        )
-        return e, q_arr, loc_topo, loc_lens, rad_V, rad_U
-
-    if small_jobs:
-        max_t = get_num_threads()
-        avail_t = max_t if threads is None else max(1, min(int(threads), max_t))
-        thread_safe_dm = (not is_lazy) or (dm_in.backend != "callable")
-        if avail_t > 1 and len(small_jobs) >= _MIN_PAR_CLUSTERS and thread_safe_dm:
-            # Longest-processing-time-first ordering minimizes tail stragglers
-            small_jobs.sort(key=lambda j: int(j[1].shape[0]), reverse=True)
-            n_workers = min(avail_t, len(small_jobs))
-            with ThreadPoolExecutor(max_workers=n_workers) as pool:
-                for e, q_arr, loc_topo, loc_lens, rad_V, rad_U in pool.map(
-                    _solve_small_job, small_jobs
-                ):
-                    edge_locals[e] = (q_arr, loc_topo, loc_lens, rad_V, rad_U)
-        else:
-            for job in small_jobs:
-                e, q_arr, loc_topo, loc_lens, rad_V, rad_U = _solve_small_job(job)
+                stats["n_subproblems"] += 1
                 edge_locals[e] = (q_arr, loc_topo, loc_lens, rad_V, rad_U)
-        stats["n_subproblems"] += len(small_jobs)
-        stats["max_depth"] = max(stats["max_depth"], depth + 1)
+            elif c <= _SMALL_CLUSTER_MAX and c + 2 <= max_size:
+                small_jobs.append((e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q))
+            else:
+                large_jobs.append((e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q))
 
-    for e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q in large_jobs:
-        c = int(q_arr.shape[0])
-        q_taxa = q_global[q_arr] if q_global is not None else (B + q_arr)
-        if c + 2 <= max_size and c + 2 <= 4096:
-            # Contiguous dense local matrix for maximum Cython speed
-            dm_loc = np.zeros((c + 2, c + 2), dtype=dt)
-            dm_loc[0, 1] = dm_loc[1, 0] = dt.type(d_uv)
-            dm_loc[0, 2:] = dm_loc[2:, 0] = dv_q.astype(dt, copy=False)
-            dm_loc[1, 2:] = dm_loc[2:, 1] = du_q.astype(dt, copy=False)
-            if not is_lazy:
-                dm_loc[2:, 2:] = dm_in[np.ix_(q_taxa, q_taxa)]
+        dt = cur_dm.dtype
+
+        def _solve_small_job(job, _cur_dm=cur_dm, _is_lazy=is_lazy, _q_global=q_global, _dt=dt):
+            e_j, q_arr_j, d_uv_j, rad_V_j, rad_U_j, dv_q_j, du_q_j = job
+            c_j = int(q_arr_j.shape[0])
+            q_taxa_j = _q_global[q_arr_j]
+            dm_loc_j = np.zeros((c_j + 2, c_j + 2), dtype=_dt)
+            dm_loc_j[0, 1] = dm_loc_j[1, 0] = _dt.type(d_uv_j)
+            dm_loc_j[0, 2:] = dm_loc_j[2:, 0] = dv_q_j.astype(_dt, copy=False)
+            dm_loc_j[1, 2:] = dm_loc_j[2:, 1] = du_q_j.astype(_dt, copy=False)
+            if not _is_lazy:
+                dm_loc_j[2:, 2:] = _cur_dm[np.ix_(q_taxa_j, q_taxa_j)]
             else:
-                sub_inner = dm_in.subset(q_taxa)
-                dm_loc[2:, 2:] = sub_inner.to_dense(threads=threads)
-        else:
-            # Strictly O(c) matrix-free virtual-anchor provider for large/recursive clusters
-            if not is_lazy:
-                base_lazy = LazyDistanceMatrix.from_dense(dm_in)
-                sub_inner = base_lazy.subset(q_taxa)
+                sub_inner_j = _cur_dm.subset(q_taxa_j)
+                dm_loc_j[2:, 2:] = sub_inner_j.to_dense(threads=1)
+            loc_topo_j, loc_lens_j = _build_and_refine_base(
+                dm_loc_j,
+                radius=radius,
+                do_nni=do_nni,
+                do_spr=do_spr,
+                batch=batch,
+                spr_radius=spr_radius,
+                tol=tol,
+                threads=1,
+            )
+            return e_j, q_arr_j, loc_topo_j, loc_lens_j, rad_V_j, rad_U_j
+
+        if small_jobs:
+            max_t = get_num_threads()
+            avail_t = max_t if threads is None else min(int(threads), max_t)
+            thread_safe_dm = not _has_callable_backend(cur_dm)
+            if avail_t > 1 and len(small_jobs) >= _MIN_PAR_CLUSTERS and thread_safe_dm:
+                small_jobs.sort(key=lambda j: int(j[1].shape[0]), reverse=True)
+                n_workers = min(avail_t, len(small_jobs))
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    for e_j, q_arr_j, loc_topo_j, loc_lens_j, rad_V_j, rad_U_j in pool.map(
+                        _solve_small_job, small_jobs
+                    ):
+                        edge_locals[e_j] = (q_arr_j, loc_topo_j, loc_lens_j, rad_V_j, rad_U_j)
             else:
-                sub_inner = dm_in.subset(q_taxa)
-            dm_loc = LazyDistanceMatrix.from_virtual_anchors(
-                sub_inner, d_uv, dv_q, du_q
+                for job in small_jobs:
+                    e_j, q_arr_j, loc_topo_j, loc_lens_j, rad_V_j, rad_U_j = _solve_small_job(job)
+                    edge_locals[e_j] = (q_arr_j, loc_topo_j, loc_lens_j, rad_V_j, rad_U_j)
+            stats["n_subproblems"] += len(small_jobs)
+            stats["max_depth"] = max(stats["max_depth"], cur_depth + 1)
+
+        if not large_jobs:
+            out_topo, out_lens = _splice_virtual_anchors(
+                m, bb_topo, bb_lens, edge_locals, local_bb_pos, local_q_pos
+            )
+            _deliver(frame, out_topo, out_lens)
+            continue
+
+        # Push splice continuation frame first, then child frames on top (LIFO)
+        frame["phase"] = 1
+        frame["m"] = m
+        frame["bb_topo"] = bb_topo
+        frame["bb_lens"] = bb_lens
+        frame["edge_locals"] = edge_locals
+        frame["local_bb_pos"] = local_bb_pos
+        frame["local_q_pos"] = local_q_pos
+        work_stack.append(frame)
+
+        base_lazy_for_dense = (
+            LazyDistanceMatrix.from_dense(cur_dm) if not is_lazy else None
+        )
+        for e, q_arr, d_uv, rad_V, rad_U, dv_q, du_q in reversed(large_jobs):
+            c = int(q_arr.shape[0])
+            q_taxa = q_global[q_arr]
+            if c + 2 <= max_size and c + 2 <= 4096:
+                dm_loc = np.zeros((c + 2, c + 2), dtype=dt)
+                dm_loc[0, 1] = dm_loc[1, 0] = dt.type(d_uv)
+                dm_loc[0, 2:] = dm_loc[2:, 0] = dv_q.astype(dt, copy=False)
+                dm_loc[1, 2:] = dm_loc[2:, 1] = du_q.astype(dt, copy=False)
+                if not is_lazy:
+                    dm_loc[2:, 2:] = cur_dm[np.ix_(q_taxa, q_taxa)]
+                else:
+                    sub_inner = cur_dm.subset(q_taxa)
+                    dm_loc[2:, 2:] = sub_inner.to_dense(threads=threads)
+            else:
+                # Strictly O(c) zero-copy subset + virtual-anchor wrapper
+                if not is_lazy:
+                    sub_inner = base_lazy_for_dense.subset(q_taxa, materialize_limit=0)
+                else:
+                    sub_inner = _zero_copy_subset(cur_dm, q_taxa)
+                dm_loc = LazyDistanceMatrix.from_virtual_anchors(
+                    sub_inner, d_uv, dv_q, du_q
+                )
+
+            work_stack.append(
+                {
+                    "phase": 0,
+                    "dm_in": dm_loc,
+                    "backbone_topo": None,
+                    "depth": cur_depth + 1,
+                    "active_perm": None,
+                    "has_virtual_anchors": True,
+                    "parent": frame,
+                    "parent_edge_info": (e, q_arr, rad_V, rad_U),
+                }
             )
 
-        loc_topo, loc_lens = _dnc_recursive(
-            dm_loc,
-            max_size=max_size,
-            backbone_topo=None,
-            do_nni=do_nni,
-            do_spr=do_spr,
-            radius=radius,
-            batch=batch,
-            spr_radius=spr_radius,
-            tol=tol,
-            threads=threads,
-            depth=depth + 1,
-            stats=stats,
-        )
-        edge_locals[e] = (q_arr, loc_topo, loc_lens, rad_V, rad_U)
-
-    # Step 5: Exact O(m) Virtual-Anchor splicing (deterministic order: 0 first, then sorted e > 0)
-    n_tot = 2 * m - 3
-    out_topo = np.empty((n_tot, 4), dtype=np.intp)
-    out_lens = np.empty(n_tot, dtype=np.float64)
-    out_topo[:n_bb] = bb_topo
-    out_lens[:n_bb] = bb_lens
-
-    next_slot = n_bb
-
-    ordered_edges = ([0] if 0 in edge_locals else []) + sorted(
-        e for e in edge_locals if e != 0
-    )
-
-    for e in ordered_edges:
-        q_arr, loc_topo, loc_lens, rad_V, rad_U = edge_locals[e]
-        n_loc = int(loc_topo.shape[0])
-
-        # Locate the leaf node representing taxon 1 (virtual_U)
-        u_leaf = -1
-        for v in range(1, n_loc):
-            if int(loc_topo[v, 0]) == 0 and int(loc_topo[v, 1]) == 1:
-                u_leaf = v
-                break
-        if u_leaf < 0:
-            raise RuntimeError("Virtual anchor U (taxon 1) not found in local tree.")
-
-        if e == 0:
-            # Move old internal node 0 to fresh slot `old0` (keeping its children)
-            old0 = next_slot
-            next_slot += 1
-            old_l = int(out_topo[0, 0])
-            old_r = int(out_topo[0, 1])
-            out_topo[old0, 0] = old_l
-            out_topo[old0, 1] = old_r
-            out_topo[old_l, 2] = old0
-            out_topo[old_r, 2] = old0
-
-            # Map loc_topo nodes: 0 -> 0, u_leaf -> old0, others -> fresh slots
-            mapping = np.empty(n_loc, dtype=np.intp)
-            mapping[0] = 0
-            mapping[u_leaf] = old0
-            for v in range(1, n_loc):
-                if v != u_leaf:
-                    mapping[v] = next_slot
-                    next_slot += 1
-
-            for v in range(n_loc):
-                if v == u_leaf:
-                    continue
-                mv = int(mapping[v])
-                lft = int(loc_topo[v, 0])
-                rgt = int(loc_topo[v, 1])
-                if lft == 0:
-                    out_topo[mv, 0] = 0
-                    out_topo[mv, 1] = B + int(q_arr[rgt - 2])
-                else:
-                    out_topo[mv, 0] = int(mapping[lft])
-                    out_topo[mv, 1] = int(mapping[rgt])
-
-                if v == 0:
-                    out_topo[mv, 2] = 0
-                    out_topo[mv, 3] = 0
-                    out_lens[mv] = float(loc_lens[0]) - rad_V
-                else:
-                    out_topo[mv, 2] = int(mapping[int(loc_topo[v, 2])])
-                    out_topo[mv, 3] = int(mapping[int(loc_topo[v, 3])])
-                    out_lens[mv] = float(loc_lens[v])
-
-            # Wire `old0` into `u_leaf`'s parent/sibling slot
-            out_topo[old0, 2] = int(mapping[int(loc_topo[u_leaf, 2])])
-            out_topo[old0, 3] = int(mapping[int(loc_topo[u_leaf, 3])])
-            out_lens[old0] = float(loc_lens[u_leaf]) - rad_U
-        else:
-            # Read LIVE parent/sibling of `e` (handles simultaneous sibling/parent splices!)
-            par_e = int(out_topo[e, 2])
-            sib_e = int(out_topo[e, 3])
-            side_e = 0 if int(out_topo[par_e, 0]) == e else 1
-
-            # Map loc_topo nodes: u_leaf -> e, all others (incl. 0) -> fresh slots
-            mapping = np.empty(n_loc, dtype=np.intp)
-            mapping[u_leaf] = e
-            for v in range(n_loc):
-                if v != u_leaf:
-                    mapping[v] = next_slot
-                    next_slot += 1
-
-            top_e = int(mapping[0])
-
-            for v in range(n_loc):
-                if v == u_leaf:
-                    continue
-                mv = int(mapping[v])
-                lft = int(loc_topo[v, 0])
-                rgt = int(loc_topo[v, 1])
-                if lft == 0:
-                    out_topo[mv, 0] = 0
-                    out_topo[mv, 1] = B + int(q_arr[rgt - 2])
-                else:
-                    out_topo[mv, 0] = int(mapping[lft])
-                    out_topo[mv, 1] = int(mapping[rgt])
-
-                if v == 0:
-                    out_topo[mv, 2] = par_e
-                    out_topo[mv, 3] = sib_e
-                    out_lens[mv] = float(loc_lens[0]) - rad_V
-                else:
-                    out_topo[mv, 2] = int(mapping[int(loc_topo[v, 2])])
-                    out_topo[mv, 3] = int(mapping[int(loc_topo[v, 3])])
-                    out_lens[mv] = float(loc_lens[v])
-
-            # Wire `par_e` and `sib_e` to `top_e`
-            out_topo[par_e, side_e] = top_e
-            out_topo[sib_e, 3] = top_e
-
-            # Wire `e` into `u_leaf`'s parent/sibling slot (preserving `e`'s children!)
-            out_topo[e, 2] = int(mapping[int(loc_topo[u_leaf, 2])])
-            out_topo[e, 3] = int(mapping[int(loc_topo[u_leaf, 3])])
-            out_lens[e] = float(loc_lens[u_leaf]) - rad_U
-
-    return out_topo, out_lens
+    assert root_result is not None
+    return root_result
 
 
 def dnc(
@@ -653,9 +797,12 @@ def dnc(
         unbounded exact SPR).
     starts : int, default=0
         Number of independent randomly shuffled taxon-order starts. ``0``
-        (default) uses the original input order; ``k >= 1`` runs ``k``
-        independent starts and returns the shortest tree (or fuses them when
-        ``fuse=True``).
+        (default) uses deterministic evenly-spaced integer striding across
+        the input order at every recursion level (zero RNG, 100% reproducible,
+        and phylum-stratified on taxonomically sorted inputs); ``k >= 1``
+        activates a single global RNG controlled by ``seed`` to run ``k``
+        randomly shuffled starts and returns the shortest tree (or fuses
+        them when ``fuse=True``).
     fuse : bool, default=False
         If True (with ``starts >= 2``), combine the ``starts`` candidate trees
         via exact BME Tree-Fusing (:func:`~bmel.fuse`).
@@ -684,6 +831,29 @@ def dnc(
         Reconstructed unrooted phylogenetic tree.
     stats : dict, optional
         Returned only when ``return_stats=True``.
+
+    Notes
+    -----
+    **Branch-length semantics and complexity:** To preserve strict
+    :math:`O(N \\log N)` time and :math:`O(N)` memory, single-start ``dnc``
+    retains the locally spliced, radial-corrected branch lengths (leaving
+    untouched backbone edges at their backbone balanced lengths) rather than
+    recomputing global balanced branch lengths across all :math:`N` taxa.
+    These spliced branch lengths are **100% exact on additive trees** across
+    arbitrary recursion depths and serve as fast local approximations on
+    non-additive (noisy) distance matrices.
+
+    Computing exact global Pauplin balanced branch lengths requires an
+    :math:`O(N^2)` pass over the full tree. Consequently:
+
+    - Single-start ``dnc`` (``starts=0`` or ``starts=1``) stays strictly
+      :math:`O(N \\log N)`.
+    - Multi-start without fusing (``starts >= 2, fuse=False``) stays
+      :math:`O(N \\log N)` and selects among candidate starts using their
+      spliced total lengths.
+    - Multi-start with fusing (``starts >= 2, fuse=True``) invokes global
+      :math:`O(N^2)` Pauplin scoring inside :func:`~bmel.fuse` and returns
+      exact global balanced branch lengths.
 
     See Also
     --------
@@ -717,6 +887,8 @@ def dnc(
     starts_i = int(starts)
     if starts_i < 0:
         raise ValueError("`starts` must be >= 0.")
+    if threads is not None and int(threads) < 1:
+        raise ValueError(f"`threads` must be a positive integer, got {threads!r}.")
 
     if dedup:
         if backbone is not None:
@@ -783,6 +955,8 @@ def dnc(
         B = len(bb_ids)
         if B < 3:
             raise ValueError("Backbone tree must contain at least 3 taxa.")
+        if len(set(bb_ids)) != B:
+            raise ValueError("Backbone tree contains duplicate taxon IDs.")
         id_to_idx = {tid: idx for idx, tid in enumerate(ids)}
         if len(id_to_idx) != len(ids):
             raise ValueError("Distance matrix contains duplicate taxon IDs.")

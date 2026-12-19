@@ -284,6 +284,15 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--dist-only cannot be combined with tree reconstruction or placement flags.")
     if args.init_tree is not None and (args.backbone is not None or args.place or args.divide is not None):
         parser.error("--init-tree cannot be combined with --backbone, --place, or --divide.")
+    if args.fuse_trees is not None and (
+        args.init_tree is not None
+        or args.backbone is not None
+        or args.place
+        or args.divide is not None
+    ):
+        parser.error(
+            "--fuse-trees cannot be combined with --init-tree, --backbone, --place, or --divide."
+        )
     if args.init_tree is not None and not (args.nni or args.spr):
         parser.error("--init-tree requires at least one of --nni or --spr.")
     if args.place and args.backbone is None:
@@ -484,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
             spr=args.spr,
             radius=args.radius,
             batch=args.batch,
-            spr_radius=args.spr_radius if args.spr_radius is not None else 8,
+            spr_radius=args.spr_radius,
             starts=args.starts,
             fuse=args.fuse,
             seed=args.seed,
