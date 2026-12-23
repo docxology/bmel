@@ -107,15 +107,15 @@ def _check_tree_array(tree: np.ndarray):
     assert tree[0, 2] == 0 and tree[0, 3] == 0
     seen_taxa = {0}
     for u in range(n):
-        l, r, p, s = map(int, tree[u])
-        if l == 0:
+        lft, rgt, p, s = map(int, tree[u])
+        if lft == 0:
             assert u != 0
-            assert 1 <= r < m
-            seen_taxa.add(r)
+            assert 1 <= rgt < m
+            seen_taxa.add(rgt)
         else:
-            assert 1 <= l < n and 1 <= r < n and l != r
-            assert tree[l, 2] == u and tree[r, 2] == u
-            assert tree[l, 3] == r and tree[r, 3] == l
+            assert 1 <= lft < n and 1 <= rgt < n and lft != rgt
+            assert tree[lft, 2] == u and tree[rgt, 2] == u
+            assert tree[lft, 3] == rgt and tree[rgt, 3] == lft
         if u > 0:
             assert tree[p, 0] == u or tree[p, 1] == u
             assert tree[s, 3] == u

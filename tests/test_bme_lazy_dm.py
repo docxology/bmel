@@ -9,7 +9,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy.spatial.distance import pdist as sp_pdist, squareform
+from scipy.spatial.distance import pdist as sp_pdist
+from scipy.spatial.distance import squareform
 
 from bmel import LazyDistanceMatrix, _bme_dfree, align_dists, bme_dfree
 
@@ -75,7 +76,8 @@ def _assert_allclose_nan(actual, expected, rtol=1e-12, atol=1e-14, k2p_exact_sat
 @pytest.mark.parametrize("metric", ["pdist", "jc69", "k2p", "f81", "hamming"])
 def test_dna_align_dists_parity_skbio(L, shared_by_all, metric):
     pytest.importorskip("skbio", reason="scikit-bio is required for parity tests")
-    from skbio.alignment import TabularMSA, align_dists as sk_align_dists
+    from skbio.alignment import TabularMSA
+    from skbio.alignment import align_dists as sk_align_dists
     from skbio.sequence import DNA
 
     seqs = _make_random_dna_seqs(12, L, seed=100 + L, gap_prob=0.04 if shared_by_all else 0.15)
@@ -103,7 +105,8 @@ def test_dna_align_dists_parity_skbio(L, shared_by_all, metric):
 @pytest.mark.parametrize("metric", ["jc69", "k2p", "f81"])
 def test_dna_gamma_and_rna_parity(gamma, metric):
     pytest.importorskip("skbio", reason="scikit-bio is required for parity tests")
-    from skbio.alignment import TabularMSA, align_dists as sk_align_dists
+    from skbio.alignment import TabularMSA
+    from skbio.alignment import align_dists as sk_align_dists
     from skbio.sequence import RNA
 
     seqs = [s.replace("T", "U") for s in _make_random_dna_seqs(10, 130, seed=42, gap_prob=0.08)]
@@ -117,7 +120,8 @@ def test_dna_gamma_and_rna_parity(gamma, metric):
 
 def test_dna_edge_cases_all_gaps_saturated_monomorphic():
     pytest.importorskip("skbio", reason="scikit-bio is required for parity tests")
-    from skbio.alignment import TabularMSA, align_dists as sk_align_dists
+    from skbio.alignment import TabularMSA
+    from skbio.alignment import align_dists as sk_align_dists
     from skbio.sequence import DNA
 
     # Include all-gap sequence, identical sequences, and completely different sequences (saturated)
@@ -168,7 +172,8 @@ def test_dna_edge_cases_all_gaps_saturated_monomorphic():
 @pytest.mark.parametrize("shared_by_all", [True, False])
 def test_protein_align_dists_parity(L, shared_by_all):
     pytest.importorskip("skbio", reason="scikit-bio is required for parity tests")
-    from skbio.alignment import TabularMSA, align_dists as sk_align_dists
+    from skbio.alignment import TabularMSA
+    from skbio.alignment import align_dists as sk_align_dists
     from skbio.sequence import Protein
     from skbio.sequence.distance import jc69_correct
 
@@ -200,7 +205,8 @@ def test_protein_align_dists_parity(L, shared_by_all):
 @pytest.mark.parametrize("ext", [".aln", ".aln.gz", ".aln.xz"])
 def test_fasta_streaming_dna_and_protein(tmp_path, ext):
     pytest.importorskip("skbio", reason="scikit-bio is required for parity tests")
-    from skbio.alignment import TabularMSA, align_dists as sk_align_dists
+    from skbio.alignment import TabularMSA
+    from skbio.alignment import align_dists as sk_align_dists
     from skbio.sequence import DNA, Protein
 
     # DNA with wrapped lines, lowercase, gaps, N, degenerate codes
@@ -362,7 +368,8 @@ def test_reorder_lazy_dna_and_features():
 @pytest.mark.skipif(not DATA_DIR.exists(), reason="Local alignment data not present")
 def test_real_alignments_il6_mafft_seaview_deblur():
     pytest.importorskip("skbio", reason="scikit-bio is required for parity tests")
-    from skbio.alignment import TabularMSA, align_dists as sk_align_dists
+    from skbio.alignment import TabularMSA
+    from skbio.alignment import align_dists as sk_align_dists
     from skbio.sequence import DNA, Protein
     from skbio.tree._me import _bme as sk_bme
 
