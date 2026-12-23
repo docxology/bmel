@@ -80,6 +80,19 @@ def _make_prot_lut(case_insensitive: bool = True) -> np.ndarray:
     return lut
 
 
+def _ensure_unique_ids(ids, source: str = "alignment") -> None:
+    """Raise ``ValueError`` if sequence/taxon IDs are duplicated."""
+    ids_t = tuple(str(x) for x in ids)
+    seen: set[str] = set()
+    for tid in ids_t:
+        if tid in seen:
+            raise ValueError(
+                f"Duplicate sequence/taxon ID {tid!r} in {source}; "
+                "sequence and taxon IDs must be unique."
+            )
+        seen.add(tid)
+
+
 def _resolve_threads(threads: int | None) -> int:
     max_t = get_max_threads()
     if threads is None:
@@ -674,6 +687,7 @@ class LazyDistanceMatrix:
 
                 file_ids, seqs_raw = read_phylip_msa(path)
                 src_ids = ids if ids is not None else file_ids
+                _ensure_unique_ids(src_ids, str(path))
                 # Fall through into the in-memory packer below
                 nseq, L_raw = seqs_raw.shape
             elif fmt == "fasta":
@@ -683,18 +697,22 @@ class LazyDistanceMatrix:
                     seqs, has_valid, file_ids = _stream_fasta_to_prot(
                         path, lut, shared_by_all, is_ham
                     )
+                    sel_ids = ids if ids is not None else file_ids
+                    _ensure_unique_ids(sel_ids, str(path))
                     return cls._build_prot_instance(
                         seqs, has_valid, metric_l, gamma_val, proportion, nan_fill_val,
-                        ids if ids is not None else file_ids, dtype,
+                        sel_ids, dtype,
                     )
                 else:
                     lut = _make_dna_lut(st, ci)
                     planes, n_sites, has_valid, file_ids, base_counts = _stream_fasta_to_dna(
                         path, lut, shared_by_all, n_threads
                     )
+                    sel_ids = ids if ids is not None else file_ids
+                    _ensure_unique_ids(sel_ids, str(path))
                     return cls._build_dna_instance(
                         planes, n_sites, has_valid, metric_l, gamma_val, freqs, base_counts,
-                        nan_fill_val, ids if ids is not None else file_ids, dtype,
+                        nan_fill_val, sel_ids, dtype,
                     )
             else:
                 raise ValueError(
@@ -703,6 +721,7 @@ class LazyDistanceMatrix:
         else:
             # In-memory source (TabularMSA, 2D uint8 array, or sequence iterable)
             seqs_raw, inferred_st, src_ids = _coerce_msa_2d(source, seqtype, ids)
+            _ensure_unique_ids(src_ids, "alignment")
             st = inferred_st.lower()
             if seqtype is None and metric_l == "pdist" and st in ("nucl", "dna", "rna"):
                 flat = np.ascontiguousarray(seqs_raw).ravel()
