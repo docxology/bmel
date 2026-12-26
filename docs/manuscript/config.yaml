@@ -1,0 +1,17 @@
+paper:
+  title: "bmel: Linear-space Balanced Minimum Evolution phylogenetics"
+  version: "0.4.0"
+authors:
+  - name: "Qiyun Zhu"
+publication:
+  repository_url: "https://github.com/docxology/bmel"
+  year: "2026"
+keywords:
+  - phylogenetics
+  - balanced minimum evolution
+  - bioinformatics
+files:
+  - 00_abstract.md
+  - 01_introduction.md
+  - 02_methods.md
+  - 99_references.md
