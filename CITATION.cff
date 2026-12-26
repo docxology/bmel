@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use bmel, please cite the software and the BME methods it implements."
+title: "bmel: Linear-space Balanced Minimum Evolution phylogenetics"
+type: software
+authors:
+  - family-names: Zhu
+    given-names: Qiyun
+repository-code: "https://github.com/docxology/bmel"
+url: "https://github.com/docxology/bmel"
+license: BSD-3-Clause
+version: "0.4.0"
+date-released: "2026-12-26"
+keywords:
+  - phylogenetics
+  - balanced minimum evolution
+  - bioinformatics

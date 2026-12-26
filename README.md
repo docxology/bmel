@@ -296,3 +296,7 @@ make html
   matrix. *Journal of Molecular Evolution*, 51(1), 41–47.
 - Walia, S., et al. (2026). DIPPER: Ultra-fast divide-and-conquer distance-based
   phylogenetics at 10-million-taxon scale.
+
+## License and citation
+
+Released under the BSD 3-Clause License ([`LICENSE`](LICENSE); Copyright 2026 Qiyun Zhu). Citation metadata is in [`CITATION.cff`](CITATION.cff); see `docs/manuscript/` for the software methods summary.
